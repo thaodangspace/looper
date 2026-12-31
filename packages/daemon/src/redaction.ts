@@ -9,6 +9,7 @@ export interface RedactionOptions {
 
 const PRIVATE_KEY_BLOCK =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PRIVATE_KEY_MARKER = /-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/g;
 const URL_USERINFO = /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^\s/@]+)@/g;
 const AUTHORIZATION_HEADER =
   /(\b(?:authorization|proxy-authorization)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]+)/gi;
@@ -69,6 +70,7 @@ export function redactText(input: string, options?: RedactionOptions): string {
   }
   return text
     .replace(PRIVATE_KEY_BLOCK, "[REDACTED PRIVATE KEY]")
+    .replace(PRIVATE_KEY_MARKER, "[REDACTED PRIVATE KEY]")
     .replace(URL_USERINFO, `$1${REDACTED}@`)
     .replace(AUTHORIZATION_HEADER, `$1${REDACTED}`)
     .replace(JSON_SENSITIVE_VALUE, `$1"${REDACTED}"`)

@@ -3,7 +3,8 @@
   "compilerOptions": {
     "rootDir": ".",
     "noEmit": true,
-    "tsBuildInfoFile": "./tsconfig.tsbuildinfo"
+    "tsBuildInfoFile": "./tsconfig.tsbuildinfo",
+    "lib": ["ES2024", "DOM"]
   },
   "include": ["vitest.config.ts", "tests/**/*.ts"],
   "references": [

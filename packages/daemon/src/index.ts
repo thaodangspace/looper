@@ -104,3 +104,10 @@ export {
   type MarkWorkspaceBlockedInput, type MarkWorkspaceReadyInput, type WorkspaceFilter,
   type WorkspaceRecord, type WorkspaceStatus,
 } from "./storage/operations.js";
+export {
+  buildWorkerAssignment, buildWorkerContext, workerLimitsFromContract,
+  type AssignmentContextBlocked, type AssignmentContextBlockedReason,
+  type BuildWorkerAssignmentResult, type BuildWorkerContextResult,
+  type WorkerAssignmentReady, type WorkerAssignmentRequest, type WorkerContextReady,
+  type WorkerContextRequest,
+} from "./context.js";

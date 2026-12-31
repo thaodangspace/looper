@@ -1,13 +1,9 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { WorkerAdapter } from "@looper/protocol";
+import { loadWorkerResources } from "./resources.js";
 import { runWorker } from "./runtime.js";
 
-/**
- * Phase 5 installs the Pi SDK adapter here. In Phase 4 the production entry
- * fails closed instead of loading scripts from flags, environment or IPC.
- */
-const installedAdapter: WorkerAdapter | undefined = undefined;
 const FORBIDDEN_WORKER_OVERRIDES = [
   "LOOPER_WORKER_SCRIPT", "LOOPER_WORKER_ADAPTER", "LOOPER_WORKER_MODULE",
 ] as const;
@@ -21,11 +17,19 @@ export async function runWorkerMain(): Promise<number> {
     process.stderr.write("Worker script or adapter override is not supported\n");
     return 1;
   }
-  if (installedAdapter === undefined) return 1;
   const workerId = process.env.LOOPER_WORKER_ID;
   if (workerId === undefined) return 1;
+  let adapter: WorkerAdapter;
   try {
-    return await runWorker({ workerId, adapter: installedAdapter });
+    const resources = loadWorkerResources(process.env);
+    const { createPiAdapter } = await import("./pi-adapter.js");
+    adapter = createPiAdapter({ resources });
+  } catch {
+    // Missing, unsafe or unavailable explicit resources fail closed before ready.
+    return 1;
+  }
+  try {
+    return await runWorker({ workerId, adapter });
   } catch {
     return 1;
   }

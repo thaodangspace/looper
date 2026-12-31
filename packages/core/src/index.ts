@@ -8,3 +8,4 @@ export {
 export * from "./budget.js";
 export * from "./contract.js";
 export * from "./lifecycle.js";
+export * from "./context.js";

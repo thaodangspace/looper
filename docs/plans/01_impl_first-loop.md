@@ -70,6 +70,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/workspace.te
 
 ## Phase 4 — Fenced process boundary
 
+Locked at: 2d797026cf3083bf72de4db01d619ae0cab63917 — 2026-12-31
+
 Objective: manage a scripted worker independently of Pi. Depends on: 3. Read [worker](../architecture/worker-runtime.md) and [protocol](../architecture/protocol.md).
 
 Files: `P/protocol/src/worker.ts`, `P/daemon/src/{workers,deadlines}.ts`, `P/worker/src/{main,runtime}.ts`, `scripts/manifest.mjs`, `P/cli/src/daemon.ts`, `tests/integration/cli.test.ts`, `tests/support/scripted-worker.ts`, `tests/chaos/worker.test.ts`.
