@@ -8,13 +8,15 @@ status: ready-for-implementation
 
 ## Phase order
 
-1. Toolchain and package fences → 2. Protocol and configuration → 3. Durable receipts → 4. Local service → 5. Typed status client → 6. Fault harness and release gate. All sequential; no phase locked. [Specification](00_spec_foundation.md).
+1. Toolchain and package fences → 2. Protocol and configuration → 3. Durable receipts → 4. Local service → 5. Typed status client → 6. Fault harness and release gate. All sequential; see lock markers below. [Specification](00_spec_foundation.md).
 
 ## Cross-cutting rules
 
 Use [AGENTS.md](../../AGENTS.md) and [package map](../architecture/overview.md). Work inside Looper from a committed docs baseline; one fresh child, independently verified commit and closed child per phase. Only listed sources/tests and their package barrels/manifests, necessary TypeScript project references and `pnpm-lock.yaml` for dependency changes. File lists use brace expansion; `P` below means `packages/`. Root tests are Vitest; `pnpm exec vitest run <file>` must run that file, not an empty suite. Preserve clean build and typecheck each phase. No service install, live APIs, Pi bootstrap or parent edits. Hand off exact names, tested commands, deviations and next dependencies. A phase is done only when its gate and stated negative controls pass.
 
 ## Phase 1 — Toolchain and ownership fences
+
+Locked at: d1216a3f142f4c7844d62e64c3ce44004e785c9b — 2026-12-31
 
 Objective: establish reproducible strict builds and executable tests. Depends on: committed documentation only. Read [testing](../quality/testing-strategy.md).
 

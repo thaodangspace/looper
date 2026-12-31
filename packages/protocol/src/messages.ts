@@ -1,0 +1,123 @@
+import { createHash } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { z } from "zod";
+import { ProtocolError, wireError } from "./errors.js";
+
+const id = z.string().max(128).regex(/^[a-zA-Z0-9._:-]+$/);
+const cursor = z.int().nonnegative();
+const version = z.literal(1);
+export const installationSchema = z.strictObject({
+  instance: z.enum(["stable", "dev", "test"]),
+  installationId: id,
+});
+export type Installation = z.infer<typeof installationSchema>;
+export type Instance = Installation["instance"];
+
+// Both peers can derive the default from the canonical home without reading daemon config.
+export function defaultInstallationId(home: string): string {
+  return createHash("sha256").update(home).digest("hex");
+}
+
+// Check length before validating entries: even a capped line can contain
+// hundreds of thousands of invalid elements and generate as many issues.
+function boundedArray<T extends z.ZodType>(item: T, max: number) {
+  return z.custom<unknown[]>((value) => Array.isArray(value) && value.length <= max)
+    .pipe(z.array(item));
+}
+
+const hello = z.strictObject({
+  majors: boundedArray(z.int().positive(), 16).refine((values) => values.length > 0),
+  client: z.enum(["cli", "tui", "pi-extension", "test"]),
+  installation: installationSchema,
+  cursor: cursor.optional(),
+});
+const helloResult = z.strictObject({
+  major: z.int().positive(),
+  installation: installationSchema,
+  capabilities: boundedArray(z.enum(["daemon.status", "events.subscribe"]), 2),
+});
+export type Hello = z.infer<typeof hello>;
+export type HelloResult = Omit<z.infer<typeof helloResult>, "major"> & { major: 1 };
+
+const status = z.strictObject({
+  version: z.string().min(1).max(128),
+  installation: installationSchema,
+  home: z.string().max(4096).refine((path) => isAbsolute(path) && !path.includes("\0")),
+  schemaVersion: z.int().nonnegative(),
+  recoveryStage: z.enum(["starting", "recovering", "ready", "blocked", "stopping"]),
+  ready: z.boolean(),
+  revision: cursor,
+  lastSequence: cursor,
+}).refine((value) => value.ready === (value.recoveryStage === "ready"));
+export type DaemonStatus = z.infer<typeof status>;
+
+const request = { v: version, id, kind: z.literal("command") };
+const command = z.discriminatedUnion("method", [
+  z.strictObject({ ...request, method: z.literal("hello"), params: hello }),
+  z.strictObject({ ...request, method: z.literal("daemon.status"), params: z.strictObject({}) }),
+  z.strictObject({
+    ...request, method: z.literal("events.subscribe"), params: z.strictObject({ cursor }),
+  }),
+]);
+export type ClientFrame = z.infer<typeof command>;
+
+const response = { v: version, id, kind: z.literal("result") };
+const result = z.discriminatedUnion("method", [
+  z.strictObject({ ...response, method: z.literal("hello"), result: helloResult }),
+  z.strictObject({ ...response, method: z.literal("daemon.status"), result: status }),
+  z.strictObject({
+    ...response, method: z.literal("events.subscribe"), result: z.strictObject({ cursor }),
+  }),
+]);
+const failure = z.strictObject({ v: version, id, kind: z.literal("error"), error: wireError });
+const event = z.strictObject({
+  v: version,
+  kind: z.literal("event"),
+  sequence: z.int().positive(),
+  type: id,
+  timestamp: z.iso.datetime(),
+  correlationId: id,
+  causationId: id.optional(),
+});
+export type EventFrame = z.infer<typeof event>;
+const server = z.discriminatedUnion("kind", [result, failure, event]);
+export type ServerFrame = z.infer<typeof server>;
+export type Frame = ClientFrame | ServerFrame;
+/** The sender, not the endpoint reading the bytes. */
+export type Direction = "client" | "server";
+export type FrameFor<D extends Direction> = D extends "client" ? ClientFrame : ServerFrame;
+
+export function assertInstallation(actual: Installation, expected: Installation): void {
+  if (actual.instance !== expected.instance || actual.installationId !== expected.installationId) {
+    throw new ProtocolError("INCOMPATIBLE", "Installation mismatch");
+  }
+}
+
+function requireV1(majors: number[], requestId?: string): void {
+  if (!majors.includes(1)) {
+    throw new ProtocolError("INCOMPATIBLE", "Unsupported protocol major", requestId);
+  }
+}
+
+export function negotiateHello(params: Hello, expected: Installation): HelloResult {
+  requireV1(params.majors);
+  assertInstallation(params.installation, expected);
+  return { major: 1, installation: expected, capabilities: ["daemon.status", "events.subscribe"] };
+}
+
+export function validateFrame<D extends Direction>(value: unknown, direction: D): FrameFor<D> {
+  const schema = direction === "client" ? command : direction === "server" ? server : undefined;
+  const parsed = schema?.safeParse(value);
+  if (!parsed?.success) {
+    const envelope = value && typeof value === "object" ? value : {};
+    const requestId = "id" in envelope ? id.safeParse(envelope.id).data : undefined;
+    if ("v" in envelope && typeof envelope.v === "number" && envelope.v !== 1) {
+      throw new ProtocolError("INCOMPATIBLE", "Unsupported protocol major", requestId);
+    }
+    throw new ProtocolError("INVALID_INPUT", "Invalid frame or direction", requestId);
+  }
+  const frame = parsed.data;
+  if (frame.kind === "command" && frame.method === "hello") requireV1(frame.params.majors, frame.id);
+  if (frame.kind === "result" && frame.method === "hello") requireV1([frame.result.major], frame.id);
+  return frame as FrameFor<D>;
+}

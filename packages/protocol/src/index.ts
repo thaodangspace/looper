@@ -1,1 +1,3 @@
-export {};
+export { ProtocolError, type ErrorCode, type WireError } from "./errors.js";
+export * from "./frames.js";
+export * from "./messages.js";
