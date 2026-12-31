@@ -46,3 +46,45 @@ export type {
   ReservationStatus, UsageCertainty, UsageReceiptFilter, UsageReceiptRecord,
   UsageReceiptStatus,
 } from "./storage/ledger.js";
+export {
+  DEFAULT_BOUNDED_TEXT_BYTES, REDACTED, redactBoundedText, redactText,
+  type RedactionOptions,
+} from "./redaction.js";
+export {
+  DEFAULT_GIT_TIMEOUT_MS, GitCommandError, MAX_GIT_ARGS, MAX_GIT_ARG_BYTES,
+  MAX_GIT_ARGV_BYTES, MAX_GIT_CAPTURE_BYTES, MAX_GIT_OUTPUT_BYTES,
+  MAX_GIT_TIMEOUT_MS, createSafeGitEnv,
+  runGit, runGitChecked,
+  type GitCommandErrorCode, type GitResult, type RunGitOptions,
+} from "./git/command.js";
+export {
+  WorkspaceError, collectDirtyPaths, ensureWorkspace, readWorkspaceFacts,
+  reconcileWorkspace, resolveCommit, resolveRepository,
+  type DirtyPaths, type EnsureWorkspaceInput, type RepositoryFacts,
+  type RepositoryInfo, type WorkspaceErrorReason,
+} from "./git/workspace.js";
+export {
+  DEFAULT_MAX_SNAPSHOT_FILES, DEFAULT_MAX_SNAPSHOT_FILE_BYTES,
+  DEFAULT_MAX_SNAPSHOT_TOTAL_BYTES, MAX_SNAPSHOT_STATUS_PATHS, SnapshotError,
+  captureWorkspaceSnapshot,
+  type CaptureSnapshotOptions, type SnapshotBlobRef, type SnapshotContentWriter,
+  type SnapshotErrorReason, type SnapshotFileEntry, type SnapshotIndex,
+  type SnapshotStagedContent, type SnapshotUncaptured, type WorkspaceSnapshot,
+} from "./git/snapshot.js";
+export {
+  CheckpointError, assertCheckpointRestorable, readActiveCheckpoint,
+  readCheckpoint, readCheckpointContent, writeCheckpoint,
+  type CheckpointErrorReason, type CheckpointManifest, type ReadCheckpointResult,
+  type WriteCheckpointInput, type WriteCheckpointResult,
+} from "./checkpoint.js";
+export {
+  DEFAULT_WORKSPACE_READ_LIMIT, MAX_CAPTURED_FILES, MAX_CAPTURED_TOTAL_BYTES,
+  MAX_CHECKPOINT_FILE_BYTES, MAX_HANDOFF_BYTES, MAX_HANDOFF_ITEM_BYTES,
+  MAX_HANDOFF_ITEMS, MAX_HANDOFF_TEXT_BYTES, MAX_MANIFEST_BYTES,
+  MAX_WORKSPACE_READ_LIMIT, normalizeCheckpointHandoff, normalizePendingEffects,
+  type BeginWorkspaceSetupInput, type CheckpointFilter, type CheckpointHandoff,
+  type CheckpointHandoffInput, type CheckpointKind, type CheckpointPointer,
+  type CheckpointRecord, type CommitCheckpointInput, type CommitCheckpointResult,
+  type MarkWorkspaceBlockedInput, type MarkWorkspaceReadyInput, type WorkspaceFilter,
+  type WorkspaceRecord, type WorkspaceStatus,
+} from "./storage/operations.js";

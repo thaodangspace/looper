@@ -42,6 +42,15 @@ import {
   type LedgerFilter, type LedgerTotals, type ReservationFilter, type ReservationRecord,
   type UsageReceiptFilter, type UsageReceiptRecord,
 } from "./ledger.js";
+import {
+  createCheckpointOperations, createCheckpointReader, insertCheckpointRow, insertWorkspaceRow,
+  listCheckpointRows, listWorkspaceRows, nextCheckpointOrdinalRow, selectActiveCheckpointRow,
+  selectCheckpointPointerRow, selectCheckpointRow, selectWorkspaceByBranchOrPath,
+  selectWorkspaceRow, updateWorkspaceStatusRow, upsertCheckpointPointerRow,
+  type CheckpointBackend, type CheckpointFilter, type CheckpointOperations,
+  type CheckpointPointer, type CheckpointReadBackend, type CheckpointReader,
+  type CheckpointRecord, type WorkspaceFilter, type WorkspaceRecord,
+} from "./operations.js";
 
 export const DEFAULT_READ_LIMIT = 100;
 export const MAX_READ_LIMIT = 500;
@@ -111,7 +120,7 @@ export interface StoreHealth {
   readonly busyTimeoutMs: number;
 }
 
-export interface TransitionContext extends AdmissionOperations {
+export interface TransitionContext extends AdmissionOperations, CheckpointOperations {
   readonly revision: number;
   readonly lastSequence: number;
   expectRevision(expected: number): void;
@@ -123,7 +132,7 @@ export interface TransitionContext extends AdmissionOperations {
 
 export type Transition<T> = (context: TransitionContext) => T;
 
-export interface Store extends DomainReader {
+export interface Store extends DomainReader, CheckpointReader {
   health(): StoreHealth;
   applyOnce<T>(
     scope: string,
@@ -359,6 +368,21 @@ export function openStore(home: string, options: OpenStoreOptions): Store {
   }
 }
 
+function createCheckpointReadBackend(db: DatabaseSync): CheckpointReadBackend {
+  return {
+    workspaces: {
+      get: (workspaceId) => selectWorkspaceRow(db, workspaceId),
+      list: (filter, limit) => listWorkspaceRows(db, filter, limit),
+    },
+    checkpoints: {
+      get: (checkpointId) => selectCheckpointRow(db, checkpointId),
+      list: (filter, limit) => listCheckpointRows(db, filter, limit),
+      getPointer: (workspaceId) => selectCheckpointPointerRow(db, workspaceId),
+      getActive: (workspaceId) => selectActiveCheckpointRow(db, workspaceId),
+    },
+  };
+}
+
 function createReadBackend(db: DatabaseSync): AdmissionReadBackend {
   return {
     loops: {
@@ -395,6 +419,7 @@ class OpenedStore implements Store {
   private readonly afterCommit?: (info: CommitFaultInfo) => void;
 
   private readonly reader: DomainReader;
+  private readonly checkpointReader: CheckpointReader;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -405,6 +430,7 @@ class OpenedStore implements Store {
     this.beforeCommit = faults?.beforeCommit;
     this.afterCommit = faults?.afterCommit;
     this.reader = createDomainReader(createReadBackend(db));
+    this.checkpointReader = createCheckpointReader(createCheckpointReadBackend(db));
   }
 
   private ensureOpen(): void {
@@ -534,6 +560,46 @@ class OpenedStore implements Store {
         enqueue: enqueueIntent,
       };
       const operations = createAdmissionOperations(backend);
+      const checkpointReadBackend = createCheckpointReadBackend(db);
+      const checkpointBackend: CheckpointBackend = {
+        storeRevision: revision,
+        now: ensureTimestamp,
+        workspaces: {
+          ...checkpointReadBackend.workspaces,
+          findByBranchOrPath: (branchRef, worktreePath) =>
+            selectWorkspaceByBranchOrPath(db, branchRef, worktreePath),
+          insert: (record) => insertWorkspaceRow(db, record),
+          updateStatus: (workspaceId, status, blockedReason, updatedAt) => {
+            updateWorkspaceStatusRow(db, workspaceId, status, blockedReason, updatedAt);
+          },
+        },
+        checkpoints: {
+          ...checkpointReadBackend.checkpoints,
+          nextOrdinal: (workspaceId) => nextCheckpointOrdinalRow(db, workspaceId),
+          insert: (record) => insertCheckpointRow(db, record),
+          setPointer: (workspaceId, checkpointId, updatedAt) => {
+            upsertCheckpointPointerRow(db, workspaceId, checkpointId, updatedAt);
+          },
+        },
+        loops: {
+          getLoop: readBackend.loops.getLoop,
+          getRun: readBackend.loops.getRun,
+          getTask: readBackend.loops.getTask,
+          getAttempt: readBackend.loops.getAttempt,
+          updateTaskStatus: (taskId, status, updatedAt) => {
+            updateTaskStatus(db, taskId, status, updatedAt);
+          },
+        },
+        leases: {
+          get: readBackend.leases.get,
+          getByAttempt: readBackend.leases.getByAttempt,
+        },
+        emit: emitEvent,
+      };
+      const checkpointOperations = createCheckpointOperations(
+        checkpointBackend,
+        operations.settleUsage,
+      );
       const guard = <A extends readonly unknown[], R>(
         operation: (...args: A) => R,
       ): ((...args: A) => R) => (...args: A): R => {
@@ -583,6 +649,16 @@ class OpenedStore implements Store {
         listUsageReceipts: guard(operations.listUsageReceipts),
         getLedgerTotals: guard(operations.getLedgerTotals),
         getGlobalCaps: guard(operations.getGlobalCaps),
+        beginWorkspaceSetup: guard(checkpointOperations.beginWorkspaceSetup),
+        markWorkspaceReady: guard(checkpointOperations.markWorkspaceReady),
+        markWorkspaceBlocked: guard(checkpointOperations.markWorkspaceBlocked),
+        commitCheckpoint: guard(checkpointOperations.commitCheckpoint),
+        getWorkspace: guard(checkpointOperations.getWorkspace),
+        listWorkspaces: guard(checkpointOperations.listWorkspaces),
+        getCheckpoint: guard(checkpointOperations.getCheckpoint),
+        listCheckpoints: guard(checkpointOperations.listCheckpoints),
+        getCheckpointPointer: guard(checkpointOperations.getCheckpointPointer),
+        getActiveCheckpoint: guard(checkpointOperations.getActiveCheckpoint),
       };
       let result: T;
       try {
@@ -923,6 +999,66 @@ class OpenedStore implements Store {
     this.ensureOpen();
     try {
       return this.reader.getGlobalCaps();
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getWorkspace(workspaceId: string): WorkspaceRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.getWorkspace(workspaceId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listWorkspaces(
+    filter: WorkspaceFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly WorkspaceRecord[] {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.listWorkspaces(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getCheckpoint(checkpointId: string): CheckpointRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.getCheckpoint(checkpointId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listCheckpoints(
+    filter: CheckpointFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly CheckpointRecord[] {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.listCheckpoints(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getCheckpointPointer(workspaceId: string): CheckpointPointer | undefined {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.getCheckpointPointer(workspaceId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getActiveCheckpoint(workspaceId: string): CheckpointRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.getActiveCheckpoint(workspaceId);
     } catch (error) {
       throw mapError(error);
     }

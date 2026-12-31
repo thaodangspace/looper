@@ -263,6 +263,71 @@ export const STORE_MIGRATIONS: readonly Migration[] = Object.freeze([
       `);
     },
   }),
+  Object.freeze({
+    version: 3,
+    name: "workspaces-checkpoints",
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE workspaces (
+          workspace_id TEXT PRIMARY KEY,
+          loop_id TEXT NOT NULL REFERENCES loops(loop_id) ON DELETE CASCADE,
+          run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+          project_id TEXT NOT NULL,
+          project_root TEXT NOT NULL,
+          common_dir TEXT NOT NULL,
+          base_sha TEXT NOT NULL,
+          branch_ref TEXT NOT NULL UNIQUE,
+          worktree_path TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL CHECK (status IN ('pending', 'ready', 'blocked')),
+          blocked_reason TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          CHECK (
+            (status = 'blocked' AND blocked_reason IS NOT NULL) OR
+            (status <> 'blocked' AND blocked_reason IS NULL)
+          )
+        ) STRICT;
+
+        CREATE INDEX workspaces_loop_idx ON workspaces(loop_id);
+        CREATE INDEX workspaces_run_idx ON workspaces(run_id);
+
+        CREATE TABLE checkpoints (
+          checkpoint_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+          loop_id TEXT NOT NULL REFERENCES loops(loop_id) ON DELETE CASCADE,
+          run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+          attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+          lease_id TEXT NOT NULL REFERENCES leases(lease_id) ON DELETE CASCADE,
+          epoch INTEGER NOT NULL CHECK (epoch >= 1),
+          kind TEXT NOT NULL CHECK (kind IN ('baseline', 'checkpoint')),
+          ordinal INTEGER NOT NULL CHECK (ordinal >= 1),
+          base_sha TEXT NOT NULL,
+          head_sha TEXT NOT NULL,
+          manifest_path TEXT NOT NULL UNIQUE,
+          manifest_digest TEXT NOT NULL,
+          manifest_bytes INTEGER NOT NULL CHECK (manifest_bytes >= 1),
+          request_digest TEXT NOT NULL,
+          handoff_json TEXT,
+          pending_effects_json TEXT NOT NULL,
+          unsafe_restore INTEGER NOT NULL CHECK (unsafe_restore IN (0, 1)),
+          created_at TEXT NOT NULL,
+          UNIQUE (workspace_id, ordinal)
+        ) STRICT;
+
+        CREATE INDEX checkpoints_workspace_idx ON checkpoints(workspace_id);
+        CREATE INDEX checkpoints_attempt_idx ON checkpoints(attempt_id);
+
+        CREATE TABLE checkpoint_pointers (
+          workspace_id TEXT PRIMARY KEY
+            REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+          checkpoint_id TEXT NOT NULL
+            REFERENCES checkpoints(checkpoint_id) ON DELETE CASCADE,
+          updated_at TEXT NOT NULL
+        ) STRICT;
+      `);
+    },
+  }),
 ]);
 
 export const STORE_SCHEMA_VERSION = STORE_MIGRATIONS[STORE_MIGRATIONS.length - 1]!.version;

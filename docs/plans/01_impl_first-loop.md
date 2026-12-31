@@ -38,6 +38,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/unit/goal.test.ts` — u
 
 ## Phase 2 — Reserve before dispatch
 
+Locked at: 80b4d133d04981312317a85bc7f71424e9c6b65c — 2026-12-31
+
 Objective: couple current ownership, limits and durable dispatch. Depends on: 1. Read [scheduling](../architecture/scheduling.md).
 
 Files: `P/core/src/budget.ts`, `P/daemon/src/storage/{database,migrations,loops,ledger,leases}.ts`, `P/daemon/src/admission.ts`, `tests/integration/admission.test.ts`, `tests/simulation/budget.test.ts`. For M0 schema fixtures only: `tests/integration/{storage,daemon,cli}.test.ts`, `tests/{simulation,chaos}/foundation.test.ts`, `tests/support/simulation.ts`.
