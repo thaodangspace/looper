@@ -21,3 +21,4 @@ export {
 export type { ApplyResult, JsonValue, ReceiptRecord } from "./storage/receipts.js";
 export type { EventInput, EventPage, StoredEvent } from "./storage/events.js";
 export type { OutboxIntent, OutboxIntentInput, OutboxStatus } from "./storage/outbox.js";
+export * from "./preview.js";

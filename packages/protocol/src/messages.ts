@@ -3,9 +3,13 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { ProtocolError, wireError } from "./errors.js";
 
-const id = z.string().max(128).regex(/^[a-zA-Z0-9._:-]+$/);
-const cursor = z.int().nonnegative();
-const version = z.literal(1);
+export const PROTOCOL_VERSION = 1 as const;
+export const identifierSchema = z.string().max(128).regex(/^[a-zA-Z0-9._:-]+$/);
+export const cursorSchema = z.int().nonnegative();
+export const protocolVersionSchema = z.literal(PROTOCOL_VERSION);
+const id = identifierSchema;
+const cursor = cursorSchema;
+const version = protocolVersionSchema;
 export const installationSchema = z.strictObject({
   instance: z.enum(["stable", "dev", "test"]),
   installationId: id,
