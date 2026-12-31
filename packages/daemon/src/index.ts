@@ -111,3 +111,32 @@ export {
   type WorkerAssignmentReady, type WorkerAssignmentRequest, type WorkerContextReady,
   type WorkerContextRequest,
 } from "./context.js";
+export {
+  DEFAULT_CHECK_CAPTURE_BYTES, MAX_CHECK_CAPTURE_BYTES, MAX_REVIEWER_DIFF_BYTES,
+  MAX_REVIEWER_USAGE_REPORTS, REVIEW_ACCOUNTING_BATCH_SIZE, REVIEW_HANDOFF_CHUNK_BYTES,
+  REVIEW_HANDOFF_MAX_CHUNKS, REVIEW_HANDOFF_SUMMARY_BYTES,
+  ReviewerDispatchError, executeVerificationCheck, runForkedReviewer, verifyCandidate,
+  type CheckEnvironment, type ReviewerBudgetRequest, type ReviewerBudgetSlice,
+  type ReviewerConfig, type ReviewerExecutor,
+  type ReviewerExecutorRequest, type ReviewerTimeouts, type VerificationFailureReason,
+  type VerifyCandidateInput, type VerifyCandidateOptions, type VerifyCandidateResult,
+  type VerificationFailure, type VerificationSuccess,
+} from "./verify.js";
+export {
+  CommitError, captureCandidateState, commitVerifiedTree, computeWorktreeTreeDigest,
+  recheckVerifiedCommit,
+  type CandidateState, type CommitBlockedResult, type CommitErrorReason,
+  type CommitSuccessResult, type CommitUnchangedResult, type CommitVerifiedTreeInput,
+  type CommitVerifiedTreeResult, type RecheckVerifiedCommitFailure,
+  type RecheckVerifiedCommitInput, type RecheckVerifiedCommitResult,
+  type RecheckVerifiedCommitSuccess,
+} from "./git/commit.js";
+export {
+  DEFAULT_EVIDENCE_READ_LIMIT, MAX_EVIDENCE_CAPTURE_BYTES, MAX_EVIDENCE_READ_LIMIT,
+  MAX_EVIDENCE_REASON_BYTES, createEvidenceOperations, createEvidenceReader,
+  type CommitCompletionStatus, type CommitOperationFilter, type CommitOperationRecord,
+  type CommitOperationStatus, type CompleteCommitInput, type EvidenceBackend,
+  type EvidenceDecision, type EvidenceFilter, type EvidenceOperations,
+  type EvidenceReadBackend, type EvidenceReader, type EvidenceRecord,
+  type JournalCommitInput, type RecordEvidenceInput,
+} from "./storage/evidence.js";

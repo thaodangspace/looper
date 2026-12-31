@@ -51,6 +51,14 @@ import {
   type CheckpointPointer, type CheckpointReadBackend, type CheckpointReader,
   type CheckpointRecord, type WorkspaceFilter, type WorkspaceRecord,
 } from "./operations.js";
+import {
+  createEvidenceOperations, createEvidenceReader, insertCommitRow, insertEvidenceRow,
+  listCommitRows, listEvidenceRows, selectCommitRow, selectEvidenceRow,
+  selectLatestWorkerAttempt, updateCommitRow,
+  type CommitOperationFilter, type CommitOperationRecord, type EvidenceBackend,
+  type EvidenceFilter, type EvidenceOperations, type EvidenceReadBackend, type EvidenceReader,
+  type EvidenceRecord,
+} from "./evidence.js";
 
 export const DEFAULT_READ_LIMIT = 100;
 export const MAX_READ_LIMIT = 500;
@@ -120,7 +128,8 @@ export interface StoreHealth {
   readonly busyTimeoutMs: number;
 }
 
-export interface TransitionContext extends AdmissionOperations, CheckpointOperations {
+export interface TransitionContext
+  extends AdmissionOperations, CheckpointOperations, EvidenceOperations {
   readonly revision: number;
   readonly lastSequence: number;
   expectRevision(expected: number): void;
@@ -132,7 +141,7 @@ export interface TransitionContext extends AdmissionOperations, CheckpointOperat
 
 export type Transition<T> = (context: TransitionContext) => T;
 
-export interface Store extends DomainReader, CheckpointReader {
+export interface Store extends DomainReader, CheckpointReader, EvidenceReader {
   health(): StoreHealth;
   applyOnce<T>(
     scope: string,
@@ -383,6 +392,22 @@ function createCheckpointReadBackend(db: DatabaseSync): CheckpointReadBackend {
   };
 }
 
+function createEvidenceReadBackend(db: DatabaseSync): EvidenceReadBackend {
+  return {
+    evidence: {
+      get: (evidenceId) => selectEvidenceRow(db, evidenceId),
+      list: (filter, limit) => listEvidenceRows(db, filter, limit),
+    },
+    commits: {
+      get: (operationId) => selectCommitRow(db, operationId),
+      list: (filter, limit) => listCommitRows(db, filter, limit),
+    },
+    attempts: {
+      getLatestWorkerAttempt: (taskId) => selectLatestWorkerAttempt(db, taskId),
+    },
+  };
+}
+
 function createReadBackend(db: DatabaseSync): AdmissionReadBackend {
   return {
     loops: {
@@ -420,6 +445,7 @@ class OpenedStore implements Store {
 
   private readonly reader: DomainReader;
   private readonly checkpointReader: CheckpointReader;
+  private readonly evidenceReader: EvidenceReader;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -431,6 +457,7 @@ class OpenedStore implements Store {
     this.afterCommit = faults?.afterCommit;
     this.reader = createDomainReader(createReadBackend(db));
     this.checkpointReader = createCheckpointReader(createCheckpointReadBackend(db));
+    this.evidenceReader = createEvidenceReader(createEvidenceReadBackend(db));
   }
 
   private ensureOpen(): void {
@@ -606,6 +633,30 @@ class OpenedStore implements Store {
         assertActive();
         return operation(...args);
       };
+      const evidenceReadBackend = createEvidenceReadBackend(db);
+      const evidenceBackend: EvidenceBackend = {
+        ...evidenceReadBackend,
+        now: ensureTimestamp,
+        evidence: {
+          ...evidenceReadBackend.evidence,
+          insert: (record) => insertEvidenceRow(db, record),
+        },
+        commits: {
+          ...evidenceReadBackend.commits,
+          insert: (record) => insertCommitRow(db, record),
+          update: (record) => updateCommitRow(db, record),
+        },
+        workspaces: checkpointReadBackend.workspaces,
+        loops: {
+          getLoop: readBackend.loops.getLoop,
+          getContract: readBackend.loops.getContract,
+          getRun: readBackend.loops.getRun,
+          getTask: readBackend.loops.getTask,
+          getAttempt: readBackend.loops.getAttempt,
+        },
+        emit: emitEvent,
+      };
+      const evidenceOperations = createEvidenceOperations(evidenceBackend);
       const context: TransitionContext = {
         revision,
         lastSequence: previousLastSequence,
@@ -659,6 +710,14 @@ class OpenedStore implements Store {
         listCheckpoints: guard(checkpointOperations.listCheckpoints),
         getCheckpointPointer: guard(checkpointOperations.getCheckpointPointer),
         getActiveCheckpoint: guard(checkpointOperations.getActiveCheckpoint),
+        recordEvidence: guard(evidenceOperations.recordEvidence),
+        journalCommit: guard(evidenceOperations.journalCommit),
+        completeCommit: guard(evidenceOperations.completeCommit),
+        getEvidence: guard(evidenceOperations.getEvidence),
+        listEvidence: guard(evidenceOperations.listEvidence),
+        getCommitOperation: guard(evidenceOperations.getCommitOperation),
+        listCommitOperations: guard(evidenceOperations.listCommitOperations),
+        getLatestWorkerAttempt: guard(evidenceOperations.getLatestWorkerAttempt),
       };
       let result: T;
       try {
@@ -1059,6 +1118,57 @@ class OpenedStore implements Store {
     this.ensureOpen();
     try {
       return this.checkpointReader.getActiveCheckpoint(workspaceId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getEvidence(evidenceId: string): EvidenceRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.getEvidence(evidenceId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listEvidence(
+    filter: EvidenceFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly EvidenceRecord[] {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.listEvidence(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getCommitOperation(operationId: string): CommitOperationRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.getCommitOperation(operationId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listCommitOperations(
+    filter: CommitOperationFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly CommitOperationRecord[] {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.listCommitOperations(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLatestWorkerAttempt(taskId: string): AttemptRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.getLatestWorkerAttempt(taskId);
     } catch (error) {
       throw mapError(error);
     }

@@ -328,6 +328,84 @@ export const STORE_MIGRATIONS: readonly Migration[] = Object.freeze([
       `);
     },
   }),
+  Object.freeze({
+    version: 4,
+    name: "verification-evidence-commits",
+    up(db: DatabaseSync): void {
+      db.exec(`
+        CREATE TABLE evidence (
+          evidence_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+          loop_id TEXT NOT NULL REFERENCES loops(loop_id) ON DELETE CASCADE,
+          run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+          worker_attempt_id TEXT NOT NULL REFERENCES attempts(attempt_id) ON DELETE CASCADE,
+          worker_id TEXT,
+          reviewer_attempt_id TEXT,
+          reviewer_id TEXT,
+          contract_revision INTEGER NOT NULL CHECK (contract_revision >= 1),
+          content_digest TEXT NOT NULL,
+          base_sha TEXT NOT NULL,
+          head_sha TEXT NOT NULL,
+          subject_digest TEXT NOT NULL,
+          snapshot_digest TEXT NOT NULL,
+          input_digest TEXT NOT NULL,
+          request_digest TEXT NOT NULL,
+          loop_epoch INTEGER NOT NULL CHECK (loop_epoch >= 0),
+          loop_revision INTEGER NOT NULL CHECK (loop_revision >= 0),
+          decision TEXT NOT NULL CHECK (decision IN ('passed', 'failed')),
+          reason TEXT,
+          detail TEXT,
+          current INTEGER NOT NULL CHECK (current IN (0, 1)),
+          complete INTEGER NOT NULL CHECK (complete IN (0, 1)),
+          changed INTEGER NOT NULL CHECK (changed IN (0, 1)),
+          checks_json TEXT NOT NULL,
+          acceptance_json TEXT NOT NULL,
+          review_json TEXT,
+          created_at TEXT NOT NULL,
+          CHECK (
+            (decision = 'passed' AND reason IS NULL AND detail IS NULL) OR
+            (decision = 'failed' AND reason IS NOT NULL)
+          )
+        ) STRICT;
+
+        CREATE INDEX evidence_loop_idx ON evidence(loop_id);
+        CREATE INDEX evidence_workspace_idx ON evidence(workspace_id);
+
+        CREATE TABLE commit_operations (
+          operation_id TEXT PRIMARY KEY,
+          workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id) ON DELETE CASCADE,
+          loop_id TEXT NOT NULL REFERENCES loops(loop_id) ON DELETE CASCADE,
+          run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+          task_id TEXT NOT NULL REFERENCES tasks(task_id) ON DELETE CASCADE,
+          evidence_id TEXT NOT NULL REFERENCES evidence(evidence_id) ON DELETE CASCADE,
+          branch_ref TEXT NOT NULL,
+          base_sha TEXT NOT NULL,
+          parent_sha TEXT NOT NULL,
+          subject_digest TEXT NOT NULL,
+          request_digest TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN (
+            'pending', 'committed', 'unchanged', 'blocked', 'uncertain'
+          )),
+          commit_sha TEXT,
+          tree_sha TEXT,
+          blocked_reason TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          CHECK (
+            (status = 'pending' AND commit_sha IS NULL AND tree_sha IS NULL AND blocked_reason IS NULL) OR
+            (status = 'committed' AND commit_sha IS NOT NULL AND tree_sha IS NOT NULL AND blocked_reason IS NULL) OR
+            (status = 'unchanged' AND commit_sha IS NULL AND tree_sha IS NOT NULL AND blocked_reason IS NULL) OR
+            (status IN ('blocked', 'uncertain') AND commit_sha IS NULL AND tree_sha IS NULL AND blocked_reason IS NOT NULL)
+          )
+        ) STRICT;
+
+        CREATE INDEX commit_operations_workspace_idx ON commit_operations(workspace_id);
+        CREATE INDEX commit_operations_evidence_idx ON commit_operations(evidence_id);
+        CREATE INDEX commit_operations_loop_idx ON commit_operations(loop_id);
+      `);
+    },
+  }),
 ]);
 
 export const STORE_SCHEMA_VERSION = STORE_MIGRATIONS[STORE_MIGRATIONS.length - 1]!.version;

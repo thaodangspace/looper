@@ -9,7 +9,7 @@ import {
   type AttemptLimits, type GoalContract, type GoalContractInput,
 } from "@looper/core";
 import {
-  CheckpointError, MAX_HANDOFF_TEXT_BYTES, REDACTED, STORE_MIGRATIONS, STORE_SCHEMA_VERSION,
+  CheckpointError, MAX_HANDOFF_TEXT_BYTES, REDACTED, STORE_MIGRATIONS,
   WorkspaceError, assertCheckpointRestorable, captureWorkspaceSnapshot, createSafeGitEnv,
   ensureWorkspace, openStore, previewGoal, readActiveCheckpoint, readCheckpoint,
   readCheckpointContent, readWorkspaceFacts, redactBoundedText, redactText,
@@ -1213,13 +1213,15 @@ describe("checkpoint capture, restore safety and persistence", () => {
     stillV2.close();
     stores.length = 0;
 
-    const upgraded = open(home, { clock });
+    const upgraded = open(home, {
+      clock,
+      migrations: STORE_MIGRATIONS.slice(0, 3),
+    });
     expect(upgraded.health()).toMatchObject({
-      schemaVersion: STORE_SCHEMA_VERSION,
+      schemaVersion: 3,
       revision: 2,
       lastSequence: 2,
     });
-    expect(STORE_SCHEMA_VERSION).toBe(3);
     expect(upgraded.getMetadata("counter")).toBe("7");
     expect(upgraded.readReceipt("m0", "prior")).toMatchObject({ result: { kept: "yes" } });
     expect(upgraded.applyOnce("m0", "prior", priorPayload, () => {

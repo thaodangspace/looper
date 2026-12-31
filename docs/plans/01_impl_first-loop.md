@@ -86,6 +86,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/chaos/worker.test.ts` �
 
 ## Phase 5 — Fresh Pi SDK adapter
 
+Locked at: d45a32b7a660cb5d43cee399ce113af594668c66 — 2026-12-31
+
 Objective: run one bounded session in a child. Depends on: 4. Read the installed Pi SDK, extension and relevant session docs and full matching SDK examples before implementation; verify the selected release's exported API. Read [memory](../architecture/memory.md).
 
 Files: `P/worker/src/{main,pi-adapter,resources}.ts`, `P/core/src/context.ts`, `P/daemon/src/{context,redaction}.ts`, `tests/unit/context.test.ts`, `tests/integration/pi-adapter.test.ts`.
@@ -101,7 +103,7 @@ Verification: `pnpm build && pnpm exec vitest run tests/unit/context.test.ts tes
 
 Objective: bind success to reviewed changes. Depends on: 5. Read [engine](../architecture/execution-engine.md).
 
-Files: `P/core/src/verification.ts`, `P/daemon/src/{verify,git/commit,storage/migrations,storage/evidence}.ts`, `tests/integration/verification.test.ts`.
+Files: `P/core/src/verification.ts`, `P/daemon/src/{verify,git/commit,storage/migrations,storage/evidence}.ts`, `tests/integration/verification.test.ts`. For migration compatibility only, pin the v2 → v3 fixture in `tests/integration/workspace.test.ts` to the first three migrations and assert version 3 on that store, not on the latest global version. Verify the v3 → v4 upgrade separately in `verification.test.ts`. Additional regression gate after build: `pnpm exec vitest run tests/integration/workspace.test.ts tests/integration/admission.test.ts tests/unit/boundaries.test.ts`.
 
 Steps:
 1. Add `evaluateEvidence` keyed to candidate tree, contract, obligations and check inputs. Execute configured checks with bounded argv capture and deadlines. Missing binary, timeout, empty evidence and rejected criteria fail closed.
