@@ -1,0 +1,28 @@
+{
+  "name": "looper",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.33.2",
+  "engines": {
+    "node": "24.x"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "typecheck": "tsc -b --force",
+    "test": "vitest run --dir tests/unit"
+  },
+  "devDependencies": {
+    "@looper/cli": "workspace:*",
+    "@looper/client": "workspace:*",
+    "@looper/core": "workspace:*",
+    "@looper/daemon": "workspace:*",
+    "@looper/pi-extension": "workspace:*",
+    "@looper/protocol": "workspace:*",
+    "@looper/tui": "workspace:*",
+    "@looper/worker": "workspace:*",
+    "@types/node": "24.19.5",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12"
+  }
+}
