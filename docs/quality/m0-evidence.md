@@ -1,10 +1,44 @@
 # M0 foundation evidence
 
-Status: **provisional Phase 6 evidence** for the working tree based on commit
-`629603f0d357b5055b932a53311fa16f4fa970e6` (Phase 5). No Phase 6 commit exists
-yet. The parent must commit, verify the final immutable candidate separately in
-a disposable checkout and lock these results; nothing here is a guessed future
-commit or a self-hosting claim.
+Status: **M0 offline gates passed with limitations** on candidate
+`c92f900144b947a9c643d7270923c70b59005b23` on 2026-12-31. The Pi plan-runner
+parent independently verified each phase and the clean candidate. A separate
+read-only review covered the diff from `028e33f` through `c92f900`. This is
+not approval for self-hosting, installation, publication or promotion.
+
+## Candidate verification
+
+The verifier used a local independent clone (`--no-local`, detached at the
+full SHA above, origin removed), with empty Git status before and after the
+run. The initial clone had no `node_modules` or compiled CLI. The source
+checkout and its pending Phase 6 documentation lock were not used as test
+inputs. The verifier started with an empty environment, disposable HOME,
+Looper home, Pi directories and temporary directory, disabled package
+lifecycle scripts, and used the local pnpm store offline (50 packages reused,
+zero downloaded). The host harness was Pi 1.12.0; Looper did not load Pi.
+
+All seven commands below exited 0. All eight workspace entry points and
+corresponding declarations were independently checked after the build.
+72 tests passed, none skipped. Elapsed times are wall seconds measured with
+`/usr/bin/time -p` from 06:55:09 to 06:55:25 UTC.
+
+| Command | Wall | Observed result |
+|---|---:|---|
+| `pnpm install --frozen-lockfile` | 0.34 s | Locked dependencies; pre-build bin warning described below |
+| `pnpm build` | 4.34 s | Clean compile, executable and manifest |
+| `pnpm typecheck` | 4.20 s | Strict project checks |
+| `pnpm test` | 0.67 s | 23 unit tests |
+| `pnpm test:simulation` | 0.55 s | 8 simulation tests |
+| `pnpm test:integration` | 4.37 s | 36 integration tests |
+| `pnpm test:chaos` | 1.09 s | 5 chaos tests |
+
+Lockfile SHA-256: `3c6d65c34daee5737fe52b606a2610b71d6cd152c50344fcb489f728ca5824d9`.
+Local, temporary artifacts outside the clone: `qualification.log` (SHA-256
+`d58e301ef4a80d33081004be3c02a00b5755b28cd5200e9f8c2292b072c0925f`),
+`bin-check.log` and `review-checks.log` under `/tmp/looper-m0-check-0EDAQ0/`.
+The committed evidence and replay commands do not depend on those files.
+
+## Phase 6 provisional inputs
 
 - Base SHA: `629603f0d357b5055b932a53311fa16f4fa970e6`
 - Provisional changed-path digest (implementation, tests and root manifest,
@@ -29,10 +63,9 @@ Changed Phase 6 paths:
 - `docs/quality/m0-evidence.md` (this file)
 
 No core manifest, TypeScript reference or `pnpm-lock.yaml` change was needed.
-The final candidate qualification (detached checkout or independent clone,
-frozen install, build from scratch, immutable candidate SHA) was **not** run
-here; the parent owns it. No services, live model, network, credentials, Pi
-bootstrap, stable/dev user home or installed daemon were used.
+The working-tree measurements below preceded the independent clean candidate
+run above. Neither verification used a real provider, external network,
+credentials, Pi bootstrap, production home or installed service.
 
 ## Measured environment
 
@@ -105,7 +138,7 @@ Type exports from `@looper/core`: `Clock`, `IdSource`, `EffectDescription`,
 |---|---|
 | `@looper/protocol` | `encodeFrame`, `decodeFrame`, `FrameReader(sender,maxBytes)`, `MAX_FRAME_BYTES=1048576`, `validateFrame`, `negotiateHello`, `assertInstallation`, `installationSchema`, `defaultInstallationId`, `ProtocolError`; v1 frames are LF-delimited UTF-8 JSON with byte caps and direction validation. |
 | `@looper/daemon` | `resolveConfig(options)` / `ConfigError` (`ResolvedConfig`: canonical `home`, `installation {instance, installationId}`, `storage {maxBytes: 20_000_000_000, minFreeBytes: 10_000_000_000}`, `transport {maxFrameBytes: 1_048_576, maxQueueBytes: 8_388_608}`, `schemaVersion: 1`, field `origins`, `digest`; bounded YAML subset with optional `config.yaml` pin); `openStore(home, {clock, faults?, migrations?})` / `StoreError` (`DEFAULT_READ_LIMIT=100`, `MAX_READ_LIMIT=500`); `Store.applyOnce(scope,key,payload,transition)` returns `ApplyResult<T>` with `replayed`; `TransitionContext` exposes `revision`, `lastSequence`, `expectRevision`, `getMetadata`, `setMetadata`, `emit`, `enqueue`; `Store` exposes `health`, `readEvents(after=0,limit=100)`, `readReceipt`, `listOutbox(limit=100)`, `getMetadata`, `close`; `STORE_MIGRATIONS`, `STORE_SCHEMA_VERSION=1`; `startDaemon(config, {clock?, recoveryBarrier?, signal?})` returns `DaemonHandle {home, socketPath, version, installation, status(), close()}`; `DAEMON_VERSION`, `OWNER_LOCK_FILE="looper.lock"`, `SOCKET_FILE="looper.sock"` (the `.looper.tmp` staging pathname is internal and not exported). WAL, `synchronous=FULL`, foreign keys on, busy timeout 5000 ms; mutations are synchronous, max 64 events/intents per mutation, canonical payload hashing and receipt-first replay; `faults` hooks `beforeCommit`, `afterCommit`, `migration` are test/host injection only and never exposed as a protocol command. |
-| `@looper/client` | `createClient({socketPath, installation, client?, deadlineMs?, maxFrameBytes?, maxQueuedEvents?})` returns `LooperClient {status, subscribe, reconnect, close, connected, closed, socketPath, installation}`; `client` is optional (default `"cli"`; allowed `cli|tui|pi-extension|test`); `DEFAULT_REQUEST_DEADLINE_MS=5000`, `MAX_REQUEST_DEADLINE_MS=60000`, `DEFAULT_MAX_QUEUED_EVENTS=256`, `MAX_QUEUED_EVENTS=4096`, `ClientError`. Client is typed client-only, no daemon imports. |
+| `@looper/client` | `createClient({socketPath, installation, client?, deadlineMs?, maxFrameBytes?, maxQueuedEvents?})` returns `LooperClient {status, subscribe, reconnect, close, connected, closed, socketPath, installation}`; `client` is optional (default `"cli"`; allowed `cli`, `tui`, `pi-extension`, `test`); `DEFAULT_REQUEST_DEADLINE_MS=5000`, `MAX_REQUEST_DEADLINE_MS=60000`, `DEFAULT_MAX_QUEUED_EVENTS=256`, `MAX_QUEUED_EVENTS=4096`, `ClientError`. Client is typed client-only, no daemon imports. |
 | `@looper/cli` | `runCli`, `CLI_EXIT_CODES {OK:0, USAGE:2, UNAVAILABLE:10, INCOMPATIBLE:11, DEADLINE:12, REMOTE:13, INTERNAL:14}`; `packages/cli/dist/build-manifest.json` has `manifestVersion: 1` and `entries.cli` plus `entries.daemon` resolving `../../daemon/dist/main.js`; bin `looper` points to `./dist/main.js`. |
 | `@looper/tui`, `@looper/worker`, `@looper/pi-extension` | Buildable empty boundaries only; no pretend implementations. |
 | Test support | `tests/support/virtual-clock.ts`: `createVirtualClock({start?, monotonicStart?})` default wall `2026-01-01T00:00:00.000Z`, monotonic `0`, methods `now`, `monotonicMs`, `advance(ms)`, `setWall(value)`, `snapshot()`. `tests/support/barriers.ts`: `deferred<T>()`, `createGate()` explicit test-only gate (`entered`, `released`, `enter`, `release`); no production fault command. `tests/support/simulation.ts`: `runOwnershipSimulation`, `runProtocolSimulation`, `runSeededStoreHistory`, `assertLedgerSnapshot`, `spawnStorageFixture` (bounded validated stdin/stdout JSON IPC, max 4096-byte config/line/stderr, one barrier line, sanitized `PATH`/`HOME`/`TMPDIR`/`LANG` environment, fixed inline script importing built `packages/daemon/dist/index.js`, `SIGKILL` cleanup). |
@@ -124,9 +157,15 @@ node packages/cli/dist/main.js daemon status --json --instance test --home "$hom
 
 The foreground command resolves the separately built daemon entry through the
 build manifest; closing the CLI status process never stops the daemon. Test
-instance paths must be explicit existing temporary directories. Raise the exit
-code table from `looper --help` in diagnostics; never use the stable home in a
-test. `looper` is also available through the package `bin` symlink after build.
+instance paths must be explicit existing temporary directories. Pass the same
+absolute path in the second terminal. Stop the foreground process with Ctrl-C
+and remove only the disposable directory you created. See `--help` for exits.
+
+On a clean install, pnpm warns that it cannot link `looper` because the
+compiled entry does not exist yet. Use `packages/cli/dist/main.js` directly
+after the build, or repeat `pnpm install --frozen-lockfile` after building
+for the local shim. The verifier checked both the executable and the relinked
+`pnpm exec looper --help`. No postinstall script creates the binary.
 
 ## Migration convention
 
@@ -146,7 +185,7 @@ injection and are not a public endpoint. M0 schema version 1 contains
 `metadata`, `receipts`, `events` and `outbox` (`STRICT` tables, unique outbox
 keys, ordered event sequence, receipt primary key `(scope, key)`).
 
-## Measured commands, counts and timings
+## Provisional working-tree measurements and replay inputs
 
 All commands were run from the repository root with Node 24.22.1 on the host
 above. Wall times are `/usr/bin/time -p real`; Vitest durations are from the
@@ -169,9 +208,9 @@ pnpm build && pnpm typecheck && pnpm test && pnpm test:simulation && pnpm test:i
 ```
 
 All six commands exited 0; total passed tests 72 (unit 23, simulation 8,
-integration 36, chaos 5). The independent lost-reply/monotonic probe
+integration 36, chaos 5). The independent monotonic probe
 (`node --input-type=module` with `times=[0,10,5]` expecting `/monotonic/`)
-passed in 0.03 s after build. Seeds recorded by the new deterministic tests:
+passed after comparing each sample to its predecessor rather than the start. Seeds recorded by the new deterministic tests:
 `createSeededIds` equality check seeds 7 and 8; interpreter replay/step tests
 seeds 9 and 10 (and negative invalid seeds); F01 simulation seeds 1 and 2;
 F02 simulation seeds 7 and 11 with 24 steps; F04 simulation seeds 5 and 6;
@@ -218,11 +257,11 @@ state unchanged.
 
 ### FND1–FND5
 
-| ID | Status in this provisional tree | Evidence |
+| ID | Verified M0 behavior | Evidence |
 |---|---|---|
-| FND1 | Offline build/typecheck/unit fences and SQLite capability probes pass; clean frozen-lockfile candidate rebuild remains for the parent. | `tests/unit/boundaries.test.ts` (8 tests: manifest/source graph, core→daemon negatives, Pi SDK/SQLite fences, FTS5, WAL/FK/rollback), `tests/unit/protocol.test.ts`, `tests/unit/config.test.ts`, `pnpm build`, `pnpm typecheck`. |
+| FND1 | Clean frozen install, offline build/typecheck/unit fences and SQLite capability probes passed. | `tests/unit/boundaries.test.ts` (8 tests: manifest/source graph, core→daemon negatives, Pi SDK/SQLite fences, FTS5, WAL/FK/rollback), `tests/unit/protocol.test.ts`, `tests/unit/config.test.ts`, `pnpm build`, `pnpm typecheck`. |
 | FND2 | Explicit instance/home/config validation with dev/test/stable separation, YAML subset, identity pin, limits and digest. | `tests/unit/config.test.ts` and `tests/integration/cli.test.ts` configuration identity cases; `packages/daemon/src/config.ts`. |
-| FND3 | One kernel/SQLite home owner, independent foreground entry, startup/recovery barrier, owner-only WAL-backed socket, health/recovery stage and bounded v1 protocol; F01/F04 proven. | `tests/integration/daemon.test.ts`; new chaos F01/F04 tests; `packages/daemon/src/{owner,server,main,health}.ts`. |
+| FND3 | One kernel/SQLite home owner, independent foreground entry, startup/recovery barrier, owner-only Unix socket and WAL-backed store, health/recovery stage and bounded v1 protocol; F01/F04 proven. | `tests/integration/daemon.test.ts`; new chaos F01/F04 tests; `packages/daemon/src/{owner,server,main,health}.ts`. |
 | FND4 | Versioned migrations, atomic receipts/events/outbox, canonical payload hashes, receipt-first replay, conflict/rollback/gap behavior; test-only mutation only. | `tests/integration/storage.test.ts`; new simulation F02/F03 and chaos F02/F03 tests. |
 | FND5 | `daemon status --json` through typed client, foreground launch resolves separately built daemon manifest, no client ownership; offline simulation/socket/process facts without network/keys/services. | `tests/integration/cli.test.ts` (16 tests including manifest/tamper, status, reconnect, foreground, config pin, client deadlines/overflow/close-during-reconnect); new simulation/chaos suites. |
 
@@ -230,7 +269,7 @@ state unchanged.
 
 | ID | Status | Evidence |
 |---|---|---|
-| A0.1 | Offline portion green: eight packages build, forbidden dependency fixtures reject, unit suites and SQLite probes pass. Frozen lockfile from a clean candidate is **not** rerun here; Phase 1 verified frozen install and parent owns final qualification. | `pnpm build && pnpm typecheck && pnpm test`; `tests/unit/boundaries.test.ts`. |
+| A0.1 | Green: the clean candidate built all eight packages from the frozen lockfile, forbidden dependency fixtures rejected, unit suites and SQLite probes passed. | `pnpm build && pnpm typecheck && pnpm test`; `tests/unit/boundaries.test.ts`. |
 | A0.2 | Green: two clients reconnect, duplicate service cannot steal ownership, second home isolated. | `tests/integration/daemon.test.ts` `A0.2: independent homes and concurrent clients isolate reads and reconnect`; CLI client reconnect cases; chaos F01 ownership cases. |
 | A0.3 | Green: durable commit survives lost reply/reopen or real `SIGKILL` after commit; identical replay exactly once, conflicting payload rejects. | `tests/integration/storage.test.ts` `A0.3: replays a committed mutation after a lost reply and reopen exactly once`; new simulation F02; new chaos F02 (including pre-commit negative control). |
 | A0.4 | Green: malformed/oversized/incompatible/slow frames and cursor gaps cannot mutate state; stable CLI exits and JSON output. | `tests/integration/daemon.test.ts` F04 + A0.4 cases; `tests/integration/cli.test.ts` status/client exit cases; new simulation F04; new chaos F04 real subprocess cases. |
@@ -250,10 +289,26 @@ success-only placeholder.
 
 ## Limitations and pending coverage
 
-- **Provisional evidence**: working-tree checks only; no commit, final
-  immutable SHA, clean detached clone, frozen-lockfile install, clean build or
-  locked-evidence commit yet. The parent must requalify the final candidate and
-  record final evidence; a changed implementation needs requalification.
+The final read-only review identified four follow-ups, none classified as
+blocking the scoped M0 gates. Any implementation change requires a new
+candidate run.
+
+- **Shutdown**: use `SIGINT` or `SIGTERM` to drain. The CLI forwards `SIGHUP`,
+  but the daemon does not handle it gracefully. A separate disposable probe
+  observed launcher exit 1 and a stale socket. Restart succeeded; `SIGINT`
+  then returned 0 and removed the socket.
+- **Subscription lifetime**: `events.subscribe` replays available pages from
+  the cursor, then stops reading at the end of the history. M0 has no public
+  mutation endpoint. Do not assume live delivery of later appends; reconnect
+  or subscribe again from the cursor. A future writer needs live delivery tests.
+- **Cursor gaps**: `GAP` covers expired prefixes and cursors beyond the last
+  sequence, not verification of ledger integrity. Deleting row 2 from a
+  disposable offline three-event database produced `[1, 3]`, not `GAP`.
+- **Installation permissions**: the CLI rejects group- or world-writable
+  manifests and executable entries. Qualification used umask `0022`; a
+  group-writable checkout or build can yield `INVALID_MANIFEST`. The socket
+  publication strategy requires local filesystem support for hard links to
+  Unix sockets.
 - **Platform coverage**: measured only on macOS 27.0.1 arm64 with Node 24.22.1
   and SQLite 3.54.1. Linux `/tmp`/Unix-socket/systemd behavior, macOS
   LaunchAgent behavior, other Node 24 patches and Windows (no Unix domain

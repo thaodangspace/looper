@@ -2,13 +2,13 @@
 title: Looper M0 foundation
 milestone: M0
 spec: 00_spec_foundation.md
-status: ready-for-implementation
+status: completed
 ---
 # M0 implementation plan
 
 ## Phase order
 
-1. Toolchain and package fences → 2. Protocol and configuration → 3. Durable receipts → 4. Local service → 5. Typed status client → 6. Fault harness and release gate. All sequential; see lock markers below. [Specification](00_spec_foundation.md).
+1. Toolchain and package fences → 2. Protocol and configuration → 3. Durable receipts → 4. Local service → 5. Typed status client → 6. Fault harness and release gate. All six phases are locked below. [Specification](00_spec_foundation.md) · [Offline evidence and limitations](../quality/m0-evidence.md).
 
 ## Cross-cutting rules
 
@@ -90,6 +90,8 @@ Steps:
 Verification: `pnpm build && pnpm exec vitest run tests/integration/cli.test.ts && pnpm test` — no database import in clients; status works independently and unavailable fails clearly. Deliver executable entry manifest.
 
 ## Phase 6 — Determinism and faults
+
+Locked at: c92f900144b947a9c643d7270923c70b59005b23 — 2026-12-31
 
 Objective: prove recovery interfaces for M1. Depends on: 5. Read [failure matrix](../quality/failure-scenarios.md).
 
