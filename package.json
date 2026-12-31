@@ -10,7 +10,8 @@
   "scripts": {
     "build": "tsc -b",
     "typecheck": "tsc -b --force",
-    "test": "vitest run --dir tests/unit"
+    "test": "vitest run --dir tests/unit",
+    "test:integration": "vitest run --dir tests/integration"
   },
   "devDependencies": {
     "@looper/cli": "workspace:*",

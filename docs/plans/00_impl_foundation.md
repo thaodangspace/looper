@@ -31,6 +31,8 @@ Verification: `pnpm install --frozen-lockfile && pnpm build && pnpm typecheck &&
 
 ## Phase 2 — Wire format and home resolution
 
+Locked at: dc27bbdefdd4f171df419c38c76af79437b27bb2 — 2026-12-31
+
 Objective: validate identity and data before effects. Depends on: 1. Read [protocol](../architecture/protocol.md) and [configuration](../architecture/configuration.md).
 
 Files: `P/protocol/src/{frames,messages,errors}.ts`, `P/daemon/src/config.ts`, `tests/unit/{protocol,config}.test.ts`.
