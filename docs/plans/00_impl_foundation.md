@@ -46,6 +46,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/unit/protocol.test.ts te
 
 ## Phase 3 — Transactions and replay
 
+Locked at: 557e6d68223b208f2c7187a150a464065b14bed3 — 2026-12-31
+
 Objective: provide single-writer primitives before networking. Depends on: 2. Read [persistence](../architecture/persistence.md).
 
 Files: `P/daemon/src/storage/{database,migrations,receipts,events,outbox}.ts`, `tests/integration/storage.test.ts`, `tests/support/home.ts`, root `package.json`.
