@@ -333,8 +333,9 @@ describe("durable single-writer store", () => {
     });
     initial.close();
 
-    const failingV2: Migration = {
-      version: 2,
+    const nextVersion = STORE_SCHEMA_VERSION + 1;
+    const failingNext: Migration = {
+      version: nextVersion,
       name: "simulated-failing-upgrade",
       up(db) {
         db.exec(`
@@ -349,21 +350,23 @@ describe("durable single-writer store", () => {
     };
     expect(() => openStore(home.home, {
       clock: clock.clock,
-      migrations: [...STORE_MIGRATIONS, failingV2],
+      migrations: [...STORE_MIGRATIONS, failingNext],
     })).toThrow(failure("MIGRATION_FAILED"));
 
-    const stillV1 = open(home, { clock: clock.clock });
-    expect(stillV1.health()).toMatchObject({ schemaVersion: 1, revision: 1, lastSequence: 1 });
-    expect(stillV1.getMetadata("counter")).toBe("42");
-    expect(stillV1.readEvents(0, 10).events).toHaveLength(1);
-    expect(stillV1.listOutbox()).toHaveLength(1);
-    expect(stillV1.applyOnce("test", "prior", priorPayload, () => {
+    const stillCurrent = open(home, { clock: clock.clock });
+    expect(stillCurrent.health()).toMatchObject({
+      schemaVersion: STORE_SCHEMA_VERSION, revision: 1, lastSequence: 1,
+    });
+    expect(stillCurrent.getMetadata("counter")).toBe("42");
+    expect(stillCurrent.readEvents(0, 10).events).toHaveLength(1);
+    expect(stillCurrent.listOutbox()).toHaveLength(1);
+    expect(stillCurrent.applyOnce("test", "prior", priorPayload, () => {
       throw new Error("replayed transition must not run");
     })).toMatchObject({ replayed: true, result: { accepted: true } });
-    stillV1.close();
+    stillCurrent.close();
 
-    const hookFailingV2: Migration = {
-      version: 2,
+    const hookFailingNext: Migration = {
+      version: nextVersion,
       name: "simulated-after-failure",
       up(db) {
         db.exec("CREATE TABLE marker (id INTEGER PRIMARY KEY)");
@@ -371,20 +374,22 @@ describe("durable single-writer store", () => {
     };
     expect(() => openStore(home.home, {
       clock: clock.clock,
-      migrations: [...STORE_MIGRATIONS, hookFailingV2],
+      migrations: [...STORE_MIGRATIONS, hookFailingNext],
       faults: {
         migration: (info) => {
-          if (info.version === 2 && info.stage === "after") throw new Error("hook failure");
+          if (info.version === nextVersion && info.stage === "after") {
+            throw new Error("hook failure");
+          }
         },
       },
     })).toThrow(failure("MIGRATION_FAILED"));
-    const stillV1b = open(home, { clock: clock.clock });
-    expect(stillV1b.health().schemaVersion).toBe(1);
-    expect(stillV1b.getMetadata("counter")).toBe("42");
-    stillV1b.close();
+    const stillCurrentAfterHook = open(home, { clock: clock.clock });
+    expect(stillCurrentAfterHook.health().schemaVersion).toBe(STORE_SCHEMA_VERSION);
+    expect(stillCurrentAfterHook.getMetadata("counter")).toBe("42");
+    stillCurrentAfterHook.close();
 
-    const workingV2: Migration = {
-      version: 2,
+    const workingNext: Migration = {
+      version: nextVersion,
       name: "add-marker",
       up(db) {
         db.exec("CREATE TABLE marker (id INTEGER PRIMARY KEY)");
@@ -392,9 +397,11 @@ describe("durable single-writer store", () => {
     };
     const upgraded = open(home, {
       clock: clock.clock,
-      migrations: [...STORE_MIGRATIONS, workingV2],
+      migrations: [...STORE_MIGRATIONS, workingNext],
     });
-    expect(upgraded.health()).toMatchObject({ schemaVersion: 2, revision: 1, lastSequence: 1 });
+    expect(upgraded.health()).toMatchObject({
+      schemaVersion: nextVersion, revision: 1, lastSequence: 1,
+    });
     expect(upgraded.getMetadata("counter")).toBe("42");
     expect(upgraded.readEvents(0, 10).events).toHaveLength(1);
     expect(upgraded.listOutbox()).toHaveLength(1);
@@ -403,9 +410,11 @@ describe("durable single-writer store", () => {
     expect(() => openStore(home.home, { clock: clock.clock })).toThrow(failure("SCHEMA_NEWER"));
     const upgradedAgain = open(home, {
       clock: clock.clock,
-      migrations: [...STORE_MIGRATIONS, workingV2],
+      migrations: [...STORE_MIGRATIONS, workingNext],
     });
-    expect(upgradedAgain.health()).toMatchObject({ schemaVersion: 2, revision: 1, lastSequence: 1 });
+    expect(upgradedAgain.health()).toMatchObject({
+      schemaVersion: nextVersion, revision: 1, lastSequence: 1,
+    });
     expect(upgradedAgain.getMetadata("counter")).toBe("42");
     expect(upgradedAgain.readEvents(0, 10).events).toHaveLength(1);
     expect(upgradedAgain.listOutbox()).toHaveLength(1);

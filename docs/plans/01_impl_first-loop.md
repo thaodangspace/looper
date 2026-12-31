@@ -23,6 +23,8 @@ Use the [M0 evidence and drift report](../quality/m0-evidence.md#m1-reference-dr
 
 ## Phase 1 — Contract and lifecycle
 
+Locked at: f0d8b7404a54887e2b8d23e3945b81f241e3820f — 2026-12-31
+
 Objective: define one logical goal run independent of storage. Depends on: M0. Read [states](../architecture/state-machines.md) and [domain](../architecture/domain-model.md).
 
 Files: `P/core/src/{contract,lifecycle}.ts`, `P/protocol/src/{loops,messages}.ts`, `P/daemon/src/{preview,config}.ts`, `tests/unit/goal.test.ts`.

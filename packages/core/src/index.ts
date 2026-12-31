@@ -5,5 +5,6 @@ export {
   type InterpreterOptions, type InterpreterOutcome, type InterpreterResult,
   type InterpreterStatus, type ReplayTraceEntry,
 } from "./effects.js";
+export * from "./budget.js";
 export * from "./contract.js";
 export * from "./lifecycle.js";

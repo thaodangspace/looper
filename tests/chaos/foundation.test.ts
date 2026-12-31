@@ -368,7 +368,7 @@ describe("fault recovery at real process and storage boundaries", () => {
     fixtures.push(fixture);
     expect(await fixture.barrier).toEqual({
       stage: "migration-after",
-      version: 2,
+      version: STORE_SCHEMA_VERSION + 1,
       name: "chaos-marker",
     });
     expect(await fixture.kill()).toEqual({ code: null, signal: "SIGKILL" });
@@ -377,7 +377,7 @@ describe("fault recovery at real process and storage boundaries", () => {
     let store = openStore(home.home, { clock: () => new Date(0) });
     stores.push(store);
     expect(store.health()).toMatchObject({
-      schemaVersion: 1, revision: 1, lastSequence: 1,
+      schemaVersion: STORE_SCHEMA_VERSION, revision: 1, lastSequence: 1,
     });
     expect(store.getMetadata("counter")).toBe("1");
     expect(store.readReceipt("chaos", "prior")).toMatchObject({ result: { kept: true } });
@@ -387,7 +387,8 @@ describe("fault recovery at real process and storage boundaries", () => {
 
     const raw = new DatabaseSync(home.dbPath);
     try {
-      expect(raw.prepare("PRAGMA user_version").get()?.user_version).toBe(1);
+      expect(raw.prepare("PRAGMA user_version").get()?.user_version)
+        .toBe(STORE_SCHEMA_VERSION);
       const marker = raw.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chaos_marker'",
       ).get();
@@ -434,8 +435,9 @@ describe("fault recovery at real process and storage boundaries", () => {
     expect(store.listOutbox()).toHaveLength(1);
     store.close();
 
+    const nextVersion = STORE_SCHEMA_VERSION + 1;
     const failingV2: Migration = {
-      version: 2,
+      version: nextVersion,
       name: "failing-chaos-upgrade",
       up(db) {
         db.exec(`
@@ -463,14 +465,14 @@ describe("fault recovery at real process and storage boundaries", () => {
     store = openStore(home.home, { clock: () => new Date(0) });
     stores.push(store);
     expect(store.health()).toMatchObject({
-      schemaVersion: 1, revision: 1, lastSequence: 1,
+      schemaVersion: STORE_SCHEMA_VERSION, revision: 1, lastSequence: 1,
     });
     expect(store.getMetadata("counter")).toBe("1");
     expect(store.readReceipt("chaos", "prior")).toMatchObject({ result: { kept: true } });
     store.close();
 
     const workingV2: Migration = {
-      version: 2,
+      version: nextVersion,
       name: "add-chaos-marker",
       up(db) {
         db.exec("CREATE TABLE chaos_marker (id INTEGER PRIMARY KEY) STRICT");
@@ -481,7 +483,9 @@ describe("fault recovery at real process and storage boundaries", () => {
       migrations: [...STORE_MIGRATIONS, workingV2],
     });
     stores.push(store);
-    expect(store.health()).toMatchObject({ schemaVersion: 2, revision: 1, lastSequence: 1 });
+    expect(store.health()).toMatchObject({
+      schemaVersion: nextVersion, revision: 1, lastSequence: 1,
+    });
     expect(store.applyOnce("chaos", "prior", { expectedRevision: 0 }, () => {
       throw new Error("replayed transition must not run");
     })).toMatchObject({ replayed: true, result: { kept: true } });
@@ -500,7 +504,9 @@ describe("fault recovery at real process and storage boundaries", () => {
       migrations: [...STORE_MIGRATIONS, workingV2],
     });
     stores.push(store);
-    expect(store.health()).toMatchObject({ schemaVersion: 2, revision: 1, lastSequence: 1 });
+    expect(store.health()).toMatchObject({
+      schemaVersion: nextVersion, revision: 1, lastSequence: 1,
+    });
     expect(store.getMetadata("counter")).toBe("1");
     expect(store.readEvents(0, 10).events.map((event) => event.type)).toEqual(["test.prior"]);
     expect(store.listOutbox().map((intent) => intent.key)).toEqual(["effect:prior"]);
@@ -593,7 +599,9 @@ describe("fault recovery at real process and storage boundaries", () => {
 
     const store = openStore(home.home, { clock: () => new Date(0) });
     stores.push(store);
-    expect(store.health()).toMatchObject({ schemaVersion: 1, revision: 1, lastSequence: 2 });
+    expect(store.health()).toMatchObject({
+      schemaVersion: STORE_SCHEMA_VERSION, revision: 1, lastSequence: 2,
+    });
     expect(store.readEvents(0, 10).events.map((event) => event.sequence)).toEqual([1, 2]);
     expect(store.readEvents(0, 10).events.map((event) => event.type))
       .toEqual(["test.event", "test.event"]);

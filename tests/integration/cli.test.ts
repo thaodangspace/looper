@@ -10,7 +10,7 @@ import {
   ClientError, createClient, type EventSubscription, type LooperClient,
 } from "@looper/client";
 import {
-  DAEMON_VERSION, openStore, startDaemon, type DaemonHandle,
+  DAEMON_VERSION, openStore, startDaemon, STORE_SCHEMA_VERSION, type DaemonHandle,
 } from "@looper/daemon";
 import {
   FrameReader, defaultInstallationId, encodeFrame,
@@ -379,7 +379,7 @@ function fakeStatus(home: DaemonHome): DaemonStatus {
     version: DAEMON_VERSION,
     installation: config.installation,
     home: config.home,
-    schemaVersion: 1,
+    schemaVersion: STORE_SCHEMA_VERSION,
     recoveryStage: "ready",
     ready: true,
     revision: 1,
@@ -680,7 +680,7 @@ describe("CLI daemon status and foreground launch", () => {
       version: DAEMON_VERSION,
       installation: home.config.installation,
       home: home.home,
-      schemaVersion: 1,
+      schemaVersion: STORE_SCHEMA_VERSION,
       recoveryStage: "ready",
       ready: true,
       revision: 1,
@@ -1432,7 +1432,7 @@ describe("typed client behavior", () => {
         version: DAEMON_VERSION,
         installation: home.config.installation,
         home: home.home,
-        schemaVersion: 1,
+        schemaVersion: STORE_SCHEMA_VERSION,
         recoveryStage: "starting",
         ready: false,
         revision: 1,

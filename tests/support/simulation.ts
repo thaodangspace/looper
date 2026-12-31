@@ -4,7 +4,7 @@ import {
   type InterpreterResult, type InterpretedEvent, type ReplayTraceEntry,
 } from "@looper/core";
 import {
-  openStore, StoreError,
+  openStore, STORE_SCHEMA_VERSION, StoreError,
   type ApplyResult, type JsonValue, type Store,
 } from "@looper/daemon";
 import {
@@ -796,8 +796,9 @@ const barrier = (payload) => {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 };
 if (config.mode === "migration-after") {
+  const nextVersion = daemon.STORE_SCHEMA_VERSION + 1;
   const migration = {
-    version: 2,
+    version: nextVersion,
     name: "chaos-marker",
     up(db) {
       db.exec("CREATE TABLE chaos_marker (id INTEGER PRIMARY KEY) STRICT");
@@ -808,7 +809,7 @@ if (config.mode === "migration-after") {
     migrations: [...daemon.STORE_MIGRATIONS, migration],
     faults: {
       migration: (info) => {
-        if (info.version === 2 && info.stage === "after") {
+        if (info.version === nextVersion && info.stage === "after") {
           barrier({ stage: "migration-after", version: info.version, name: info.name });
         }
       },
@@ -867,13 +868,14 @@ function validateFixtureBarrier(value: unknown): StorageFixtureBarrier {
   const keysAllowed = new Set(["event", "stage"]);
   if (stage === "migration-after") {
     for (const key of ["version", "name"]) keysAllowed.add(key);
+    const nextVersion = STORE_SCHEMA_VERSION + 1;
     if (
-      record.version !== 2 || record.name !== "chaos-marker" ||
+      record.version !== nextVersion || record.name !== "chaos-marker" ||
       Object.keys(record).length !== keysAllowed.size
     ) {
       throw new Error("Invalid fixture migration barrier");
     }
-    return { stage, version: 2, name: "chaos-marker" };
+    return { stage, version: nextVersion, name: "chaos-marker" };
   }
   if (stage !== "afterCommit" && stage !== "beforeCommit") {
     throw new Error("Invalid fixture barrier stage");

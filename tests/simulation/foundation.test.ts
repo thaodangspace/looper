@@ -356,8 +356,9 @@ describe("deterministic fault simulation", () => {
         trace.push({ step: "disk-full", ...afterDisk, receipt: null });
         store.close();
 
+        const nextVersion = STORE_SCHEMA_VERSION + 1;
         const failingV2: Migration = {
-          version: 2,
+          version: nextVersion,
           name: "simulated-failing-upgrade",
           up(db) {
             db.exec(`
@@ -399,7 +400,7 @@ describe("deterministic fault simulation", () => {
         store.close();
 
         const workingV2: Migration = {
-          version: 2,
+          version: nextVersion,
           name: "add-marker",
           up(db) {
             db.exec("CREATE TABLE marker (id INTEGER PRIMARY KEY) STRICT");
@@ -409,7 +410,7 @@ describe("deterministic fault simulation", () => {
           clock: () => clock.now(),
           migrations: [...STORE_MIGRATIONS, workingV2],
         });
-        expect(store.health()).toMatchObject({ schemaVersion: 2, revision: 1 });
+        expect(store.health()).toMatchObject({ schemaVersion: nextVersion, revision: 1 });
         expect(store.applyOnce("sim", "prior", priorPayload, () => {
           throw new Error("replay must not run");
         })).toMatchObject({ replayed: true, result: { kept: true } });

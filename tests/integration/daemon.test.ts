@@ -5,7 +5,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
-  DAEMON_VERSION, DaemonError, openStore, resolveConfig, startDaemon,
+  DAEMON_VERSION, DaemonError, openStore, resolveConfig, startDaemon, STORE_SCHEMA_VERSION,
   type DaemonHandle,
 } from "@looper/daemon";
 import {
@@ -157,7 +157,7 @@ describe("single-owner local daemon", () => {
       version: DAEMON_VERSION,
       installation: home.config.installation,
       home: home.home,
-      schemaVersion: 1,
+      schemaVersion: STORE_SCHEMA_VERSION,
       recoveryStage: "ready",
       ready: true,
       revision: 1,
@@ -241,7 +241,7 @@ describe("single-owner local daemon", () => {
         version: DAEMON_VERSION,
         installation: home.config.installation,
         home: home.home,
-        schemaVersion: 1,
+        schemaVersion: STORE_SCHEMA_VERSION,
         recoveryStage: "starting",
         ready: false,
         revision: 1,
@@ -765,7 +765,7 @@ describe("single-owner local daemon", () => {
     await restarted.close();
 
     const newerHome = harness.createHome();
-    setSchemaVersion(newerHome, 2);
+    setSchemaVersion(newerHome, STORE_SCHEMA_VERSION + 1);
     const newerDaemon = harness.spawn(newerHome);
     expect(await newerDaemon.exited).toEqual({ code: 5, signal: null });
     expect(findErrorLine(newerDaemon.stderrLines)).toMatchObject({ code: "STORE_SCHEMA_NEWER" });

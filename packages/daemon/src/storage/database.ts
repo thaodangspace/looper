@@ -2,6 +2,11 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, parse } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  createAdmissionOperations, createDomainReader,
+  type AdmissionBackend, type AdmissionOperations, type AdmissionReadBackend,
+  type DomainReader,
+} from "../admission.js";
+import {
   appendEvent, eventStats, normalizeEvent, selectEvents,
   type EventInput, type EventPage, type NormalizedEvent,
 } from "./events.js";
@@ -18,6 +23,25 @@ import {
   hashCanonical, insertReceipt, StorageInputError,
   type ApplyResult, type JsonValue, type ReceiptRecord,
 } from "./receipts.js";
+import {
+  countAttemptsForTask, insertAttempt, insertContract, insertLoop, insertRun, insertTask,
+  listAttemptRows, listLoopRows, nextAttemptOrdinal, selectAttempt, selectContract, selectLoop,
+  selectRun, selectTask, selectTaskForLoop, updateLoopRow, updateTaskStatus,
+  type AttemptFilter, type AttemptRecord, type ContractRecord, type LoopRecord, type RunRecord,
+  type TaskRecord, type TaskStatus,
+} from "./loops.js";
+import {
+  insertLease, releaseLeaseRow, selectActiveLease, selectLease, selectLeaseByAttempt,
+  type LeaseRecord,
+} from "./leases.js";
+import {
+  aggregateLedgerTotals, countUncertainReceipts, insertReservation, insertUsageReceipt,
+  listReservationRows, listUsageReceiptRows, selectGlobalCaps, selectReservation,
+  selectReservationByAttempt, selectUsageReceipt, updateReservationRow, updateUsageReceiptRow,
+  writeGlobalCaps,
+  type LedgerFilter, type LedgerTotals, type ReservationFilter, type ReservationRecord,
+  type UsageReceiptFilter, type UsageReceiptRecord,
+} from "./ledger.js";
 
 export const DEFAULT_READ_LIMIT = 100;
 export const MAX_READ_LIMIT = 500;
@@ -87,7 +111,7 @@ export interface StoreHealth {
   readonly busyTimeoutMs: number;
 }
 
-export interface TransitionContext {
+export interface TransitionContext extends AdmissionOperations {
   readonly revision: number;
   readonly lastSequence: number;
   expectRevision(expected: number): void;
@@ -99,7 +123,7 @@ export interface TransitionContext {
 
 export type Transition<T> = (context: TransitionContext) => T;
 
-export interface Store {
+export interface Store extends DomainReader {
   health(): StoreHealth;
   applyOnce<T>(
     scope: string,
@@ -335,10 +359,42 @@ export function openStore(home: string, options: OpenStoreOptions): Store {
   }
 }
 
+function createReadBackend(db: DatabaseSync): AdmissionReadBackend {
+  return {
+    loops: {
+      getLoop: (loopId) => selectLoop(db, loopId),
+      listLoops: (limit) => listLoopRows(db, limit),
+      getContract: (loopId, revision) => selectContract(db, loopId, revision),
+      getRun: (runId) => selectRun(db, runId),
+      getTask: (taskId) => selectTask(db, taskId),
+      getTaskForLoop: (loopId) => selectTaskForLoop(db, loopId),
+      getAttempt: (attemptId) => selectAttempt(db, attemptId),
+      listAttempts: (filter, limit) => listAttemptRows(db, filter, limit),
+    },
+    leases: {
+      get: (leaseId) => selectLease(db, leaseId),
+      getByAttempt: (attemptId) => selectLeaseByAttempt(db, attemptId),
+      getActive: () => selectActiveLease(db),
+    },
+    ledger: {
+      getReservation: (reservationId) => selectReservation(db, reservationId),
+      getReservationByAttempt: (attemptId) => selectReservationByAttempt(db, attemptId),
+      listReservations: (filter, limit) => listReservationRows(db, filter, limit),
+      getReceipt: (providerAttemptId) => selectUsageReceipt(db, providerAttemptId),
+      listReceipts: (filter, limit) => listUsageReceiptRows(db, filter, limit),
+      countUncertainReceipts: (reservationId) => countUncertainReceipts(db, reservationId),
+      totals: (filter) => aggregateLedgerTotals(db, filter),
+      getGlobalCaps: () => selectGlobalCaps(db),
+    },
+  };
+}
+
 class OpenedStore implements Store {
   private closed = false;
   private readonly beforeCommit?: (info: CommitFaultInfo) => void;
   private readonly afterCommit?: (info: CommitFaultInfo) => void;
+
+  private readonly reader: DomainReader;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -348,6 +404,7 @@ class OpenedStore implements Store {
   ) {
     this.beforeCommit = faults?.beforeCommit;
     this.afterCommit = faults?.afterCommit;
+    this.reader = createDomainReader(createReadBackend(db));
   }
 
   private ensureOpen(): void {
@@ -416,11 +473,72 @@ class OpenedStore implements Store {
       const previousLastSequence = readCounterMetadata(db, "last_sequence");
       const pendingEvents: NormalizedEvent[] = [];
       const pendingIntents: NormalizedIntent[] = [];
+      let cachedTimestamp: string | undefined;
+      const ensureTimestamp = (): string => {
+        if (cachedTimestamp === undefined) cachedTimestamp = readTimestamp(this.clock);
+        return cachedTimestamp;
+      };
       let active = true;
       const assertActive = (): void => {
         if (!active) {
           throw new StoreError("INVALID_INPUT", "Transition context is no longer active");
         }
+      };
+      const emitEvent = (event: EventInput): void => {
+        assertActive();
+        if (pendingEvents.length >= MAX_EVENTS_PER_MUTATION) {
+          throw new StorageInputError("Too many events in mutation");
+        }
+        pendingEvents.push(normalizeEvent(event));
+      };
+      const enqueueIntent = (intent: OutboxIntentInput): void => {
+        assertActive();
+        if (pendingIntents.length >= MAX_INTENTS_PER_MUTATION) {
+          throw new StorageInputError("Too many outbox intents in mutation");
+        }
+        pendingIntents.push(normalizeIntent(intent));
+      };
+      const readBackend = createReadBackend(db);
+      const backend: AdmissionBackend = {
+        ...readBackend,
+        now: ensureTimestamp,
+        storeRevision: revision,
+        loops: {
+          ...readBackend.loops,
+          insertLoop: (record) => insertLoop(db, record),
+          updateLoop: (record) => updateLoopRow(db, record),
+          insertContract: (record) => insertContract(db, record),
+          insertRun: (record) => insertRun(db, record),
+          insertTask: (record) => insertTask(db, record),
+          updateTaskStatus: (taskId, status, updatedAt) => {
+            updateTaskStatus(db, taskId, status, updatedAt);
+          },
+          insertAttempt: (record) => insertAttempt(db, record),
+          nextAttemptOrdinal: (taskId) => nextAttemptOrdinal(db, taskId),
+          countAttemptsForTask: (taskId) => countAttemptsForTask(db, taskId),
+        },
+        leases: {
+          ...readBackend.leases,
+          insert: (record) => insertLease(db, record),
+          release: (leaseId, releasedAt) => releaseLeaseRow(db, leaseId, releasedAt),
+        },
+        ledger: {
+          ...readBackend.ledger,
+          insertReservation: (record) => insertReservation(db, record),
+          updateReservation: (record) => updateReservationRow(db, record),
+          insertReceipt: (record) => insertUsageReceipt(db, record),
+          updateReceipt: (record) => updateUsageReceiptRow(db, record),
+          setGlobalCaps: (caps, updatedAt) => writeGlobalCaps(db, caps, updatedAt),
+        },
+        emit: emitEvent,
+        enqueue: enqueueIntent,
+      };
+      const operations = createAdmissionOperations(backend);
+      const guard = <A extends readonly unknown[], R>(
+        operation: (...args: A) => R,
+      ): ((...args: A) => R) => (...args: A): R => {
+        assertActive();
+        return operation(...args);
       };
       const context: TransitionContext = {
         revision,
@@ -443,20 +561,28 @@ class OpenedStore implements Store {
           assertMetadataValue(value);
           writeMetadataValue(db, metadataKey, value);
         },
-        emit(event: EventInput): void {
-          assertActive();
-          if (pendingEvents.length >= MAX_EVENTS_PER_MUTATION) {
-            throw new StorageInputError("Too many events in mutation");
-          }
-          pendingEvents.push(normalizeEvent(event));
-        },
-        enqueue(intent: OutboxIntentInput): void {
-          assertActive();
-          if (pendingIntents.length >= MAX_INTENTS_PER_MUTATION) {
-            throw new StorageInputError("Too many outbox intents in mutation");
-          }
-          pendingIntents.push(normalizeIntent(intent));
-        },
+        emit: emitEvent,
+        enqueue: enqueueIntent,
+        startGoal: guard(operations.startGoal),
+        reserveAttempt: guard(operations.reserveAttempt),
+        settleUsage: guard(operations.settleUsage),
+        releaseLease: guard(operations.releaseLease),
+        getLoop: guard(operations.getLoop),
+        listLoops: guard(operations.listLoops),
+        getContract: guard(operations.getContract),
+        getRun: guard(operations.getRun),
+        getTask: guard(operations.getTask),
+        getAttempt: guard(operations.getAttempt),
+        listAttempts: guard(operations.listAttempts),
+        getLease: guard(operations.getLease),
+        getLeaseForAttempt: guard(operations.getLeaseForAttempt),
+        getActiveLease: guard(operations.getActiveLease),
+        getReservation: guard(operations.getReservation),
+        listReservations: guard(operations.listReservations),
+        getUsageReceipt: guard(operations.getUsageReceipt),
+        listUsageReceipts: guard(operations.listUsageReceipts),
+        getLedgerTotals: guard(operations.getLedgerTotals),
+        getGlobalCaps: guard(operations.getGlobalCaps),
       };
       let result: T;
       try {
@@ -474,7 +600,7 @@ class OpenedStore implements Store {
         throw new StorageInputError("Transition must be synchronous");
       }
       const resultJson = canonicalJson(result);
-      const timestamp = readTimestamp(this.clock);
+      const timestamp = ensureTimestamp();
       const sequences: number[] = [];
       for (const event of pendingEvents) {
         sequences.push(appendEvent(db, event, timestamp));
@@ -644,6 +770,159 @@ class OpenedStore implements Store {
     try {
       assertMetadataKey(key);
       return readMetadataValue(this.db, key);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLoop(loopId: string): LoopRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getLoop(loopId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listLoops(limit = DEFAULT_READ_LIMIT): readonly LoopRecord[] {
+    this.ensureOpen();
+    try {
+      return this.reader.listLoops(limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getContract(loopId: string, revision?: number): ContractRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getContract(loopId, revision);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getRun(runId: string): RunRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getRun(runId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getTask(taskId: string): TaskRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getTask(taskId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getAttempt(attemptId: string): AttemptRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getAttempt(attemptId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listAttempts(
+    filter: AttemptFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly AttemptRecord[] {
+    this.ensureOpen();
+    try {
+      return this.reader.listAttempts(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLease(leaseId: string): LeaseRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getLease(leaseId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLeaseForAttempt(attemptId: string): LeaseRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getLeaseForAttempt(attemptId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getActiveLease(): LeaseRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getActiveLease();
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getReservation(reservationId: string): ReservationRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getReservation(reservationId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listReservations(
+    filter: ReservationFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly ReservationRecord[] {
+    this.ensureOpen();
+    try {
+      return this.reader.listReservations(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getUsageReceipt(providerAttemptId: string): UsageReceiptRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getUsageReceipt(providerAttemptId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listUsageReceipts(
+    filter: UsageReceiptFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly UsageReceiptRecord[] {
+    this.ensureOpen();
+    try {
+      return this.reader.listUsageReceipts(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLedgerTotals(filter: LedgerFilter = {}): LedgerTotals {
+    this.ensureOpen();
+    try {
+      return this.reader.getLedgerTotals(filter);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getGlobalCaps(): ReturnType<DomainReader["getGlobalCaps"]> {
+    this.ensureOpen();
+    try {
+      return this.reader.getGlobalCaps();
     } catch (error) {
       throw mapError(error);
     }
