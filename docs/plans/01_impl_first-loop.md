@@ -55,6 +55,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/admission.te
 
 ## Phase 3 — Isolated work and checkpoints
 
+Locked at: 7fc05a3e1058dad22cf79c0fca4de61e5ec18daa — 2026-12-31
+
 Objective: preserve the primary checkout and partial progress. Depends on: 2. Read [Git lifecycle](../architecture/git-lifecycle.md) and [persistence](../architecture/persistence.md).
 
 Files: `P/daemon/src/git/{command,workspace,snapshot}.ts`, `P/daemon/src/{checkpoint,storage/migrations,storage/operations,redaction}.ts`, `tests/support/repo.ts`, `tests/integration/workspace.test.ts`, `tests/chaos/checkpoint.test.ts`.

@@ -78,6 +78,22 @@ export {
   type WriteCheckpointInput, type WriteCheckpointResult,
 } from "./checkpoint.js";
 export {
+  DEFAULT_ABORT_GRACE_MS, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_HEARTBEAT_TIMEOUT_MS,
+  DEFAULT_TERMINATION_TIMEOUT_MS, HeartbeatDeadline, MAX_DEADLINE_MS, MonotonicDeadline,
+  defaultMonotonicClock, defaultTimerScheduler, validateDurationMs,
+  type HeartbeatDeadlineOptions, type MonotonicClock, type MonotonicDeadlineOptions,
+  type TimerScheduler,
+} from "./deadlines.js";
+export {
+  MAX_WORKER_MESSAGE_SIZE_BYTES, WorkerError, captureOwnedProcessGroup, forkWorker,
+  inspectOwnedProcessGroup, resolveInstalledWorkerEntry, signalOwnedProcessGroup,
+  terminateOwnedProcessGroup,
+  type ForkWorkerOptions, type ForkedWorker, type OwnedGroupState, type ProcessOwnership,
+  type TerminateOwnedGroupOptions, type WorkerEnvironment, type WorkerErrorReason,
+  type WorkerExitInfo, type WorkerLifecycleEvent, type WorkerSettlement,
+  type WorkerSettlementReason,
+} from "./workers.js";
+export {
   DEFAULT_WORKSPACE_READ_LIMIT, MAX_CAPTURED_FILES, MAX_CAPTURED_TOTAL_BYTES,
   MAX_CHECKPOINT_FILE_BYTES, MAX_HANDOFF_BYTES, MAX_HANDOFF_ITEM_BYTES,
   MAX_HANDOFF_ITEMS, MAX_HANDOFF_TEXT_BYTES, MAX_MANIFEST_BYTES,

@@ -20,20 +20,24 @@ function assertRegularEntry(path, label) {
 const rootManifest = readJson(join(root, "package.json"));
 const cliManifest = readJson(join(root, "packages", "cli", "package.json"));
 const daemonManifest = readJson(join(root, "packages", "daemon", "package.json"));
+const workerManifest = readJson(join(root, "packages", "worker", "package.json"));
 
 const version = rootManifest.version;
 if (
   typeof version !== "string" ||
   cliManifest.version !== version ||
-  daemonManifest.version !== version
+  daemonManifest.version !== version ||
+  workerManifest.version !== version
 ) {
   throw new Error("Package versions must match the root version");
 }
 
 const cliEntry = join(root, "packages", "cli", "dist", "main.js");
 const daemonEntry = join(root, "packages", "daemon", "dist", "main.js");
+const workerEntry = join(root, "packages", "worker", "dist", "main.js");
 assertRegularEntry(cliEntry, "CLI");
 assertRegularEntry(daemonEntry, "daemon");
+assertRegularEntry(workerEntry, "worker");
 chmodSync(cliEntry, 0o755);
 
 const manifestDir = dirname(cliEntry);
@@ -51,6 +55,11 @@ const manifest = {
       name: daemonManifest.name,
       version: daemonManifest.version,
       path: portableRelative(manifestDir, daemonEntry),
+    },
+    worker: {
+      name: workerManifest.name,
+      version: workerManifest.version,
+      path: portableRelative(manifestDir, workerEntry),
     },
   },
 };
