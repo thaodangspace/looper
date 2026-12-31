@@ -312,6 +312,64 @@ export function listLoopRows(db: DatabaseSync, limit: number): LoopRecord[] {
   return rows.map(mapLoopRow);
 }
 
+/** Keyset page over loops for full recovery without scanning the whole store. */
+export function listLoopRowsAfter(
+  db: DatabaseSync,
+  afterLoopId: string | undefined,
+  limit: number,
+): LoopRecord[] {
+  if (limit < 1 || limit > 200 || !Number.isSafeInteger(limit)) {
+    throw new StorageInputError("Invalid loop page limit");
+  }
+  if (afterLoopId !== undefined) assertId(afterLoopId, "loop id cursor");
+  const rows = afterLoopId === undefined
+    ? db.prepare(`
+        SELECT * FROM loops ORDER BY loop_id ASC LIMIT ?
+      `).all(limit)
+    : db.prepare(`
+        SELECT * FROM loops WHERE loop_id > ? ORDER BY loop_id ASC LIMIT ?
+      `).all(afterLoopId, limit);
+  return rows.map(mapLoopRow);
+}
+
+export function selectLoopByContract(
+  db: DatabaseSync,
+  projectId: string,
+  contentDigest: string,
+): LoopRecord | undefined {
+  assertId(projectId, "project id");
+  if (typeof contentDigest !== "string" || !/^[0-9a-f]{64}$/.test(contentDigest)) {
+    throw new StorageInputError("Invalid content digest");
+  }
+  const row = db.prepare(`
+    SELECT * FROM loops
+    WHERE project_id = ? AND content_digest = ?
+    ORDER BY created_at ASC, loop_id ASC LIMIT 1
+  `).get(projectId, contentDigest);
+  return row === undefined ? undefined : mapLoopRow(row);
+}
+
+/** Bounded list page ordered newest first for explicit wire truncation. */
+export function listLoopRowsForWire(
+  db: DatabaseSync,
+  projectId: string | undefined,
+  limit: number,
+): LoopRecord[] {
+  if (limit < 1 || limit > 500 || !Number.isSafeInteger(limit)) {
+    throw new StorageInputError("Invalid loop list limit");
+  }
+  if (projectId !== undefined) assertId(projectId, "project id");
+  const rows = projectId === undefined
+    ? db.prepare(`
+        SELECT * FROM loops ORDER BY created_at DESC, loop_id DESC LIMIT ?
+      `).all(limit)
+    : db.prepare(`
+        SELECT * FROM loops WHERE project_id = ?
+        ORDER BY created_at DESC, loop_id DESC LIMIT ?
+      `).all(projectId, limit);
+  return rows.map(mapLoopRow);
+}
+
 export function insertContract(db: DatabaseSync, record: ContractRecord): void {
   if (record.actor !== "user") throw new StorageInputError("Contract actor must be user");
   db.prepare(`
@@ -414,6 +472,24 @@ export function updateTaskStatus(
     UPDATE tasks SET status = ?, updated_at = ? WHERE task_id = ?
   `).run(status, updatedAt, taskId);
   if (Number(result.changes) !== 1) throw new Error("Task update did not match one row");
+}
+
+const RUN_STATUSES = new Set<RunRecord["status"]>([
+  "queued", "running", "verifying", "succeeded", "blocked", "failed", "cancelled",
+]);
+
+export function updateRunStatus(
+  db: DatabaseSync,
+  runId: string,
+  status: RunRecord["status"],
+  updatedAt: string,
+): void {
+  assertId(runId, "run id");
+  if (!RUN_STATUSES.has(status)) throw new StorageInputError("Invalid run status");
+  const result = db.prepare(`
+    UPDATE runs SET status = ?, updated_at = ? WHERE run_id = ?
+  `).run(status, updatedAt, runId);
+  if (Number(result.changes) !== 1) throw new Error("Run update did not match one row");
 }
 
 export function insertAttempt(db: DatabaseSync, record: AttemptRecord): void {

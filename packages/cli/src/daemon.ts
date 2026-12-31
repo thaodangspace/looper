@@ -253,7 +253,7 @@ function readConfigPin(home: string): ConfigPin {
   return pin;
 }
 
-function resolveTarget(
+export function resolveTarget(
   instance: string,
   explicitHome: string | undefined,
   io: CliIO,

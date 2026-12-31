@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { ProtocolError } from "./errors.js";
+import { MAX_FRAME_BYTES } from "./frames.js";
 import {
-  cursorSchema, identifierSchema, PROTOCOL_VERSION, protocolVersionSchema,
+  cursorSchema, identifierSchema, PROTOCOL_VERSION, protocolVersionSchema, validateFrame,
+  type ClientFrame, type Direction, type ServerFrame,
 } from "./messages.js";
 
 export const MAX_CONTRACT_BYTES = 64 * 1024;
@@ -169,6 +171,7 @@ export type LoopPreviewParams = z.infer<typeof loopPreviewParamsSchema>;
 
 export const loopPreviewResultSchema = z.strictObject({
   contentDigest: digestSchema,
+  configDigest: digestSchema.optional(),
   confirmationRequired: z.literal(true),
   executionStarted: z.literal(false),
   contract: loopContractViewSchema,
@@ -181,6 +184,7 @@ export const loopStartParamsSchema = z.strictObject({
   projectPath: absolutePathSchema,
   source: loopGoalSourceSchema,
   confirmedDigest: digestSchema,
+  configDigest: digestSchema.optional(),
   confirm: z.literal(true),
 });
 export type LoopStartParams = z.infer<typeof loopStartParamsSchema>;
@@ -217,6 +221,7 @@ export type LoopListParams = z.infer<typeof loopListParamsSchema>;
 export const loopListResultSchema = z.strictObject({
   loops: boundedArray(loopSummarySchema, MAX_LOOP_LIST),
   lastSequence: cursorSchema,
+  truncated: z.boolean().optional(),
 });
 export type LoopListResult = z.infer<typeof loopListResultSchema>;
 
@@ -240,6 +245,21 @@ export const loopEvidenceSummarySchema = z.strictObject({
   decision: z.enum(["passed", "failed", "pending"]),
 });
 export type LoopEvidenceSummary = z.infer<typeof loopEvidenceSummarySchema>;
+export const loopInspectWorkspaceSchema = z.strictObject({
+  workspaceId: identifierSchema,
+  branchRef: z.string().min(1).max(256).refine((value) =>
+    /^refs\/heads\/[A-Za-z0-9][A-Za-z0-9._/-]{0,200}$/.test(value)),
+  status: z.enum(["pending", "ready", "blocked"]),
+});
+export type LoopInspectWorkspace = z.infer<typeof loopInspectWorkspaceSchema>;
+export const loopInspectCommitSchema = z.strictObject({
+  operationId: identifierSchema,
+  status: z.enum(["pending", "committed", "unchanged", "blocked", "uncertain"]),
+  branchRef: z.string().min(1).max(256),
+  commitSha: objectIdSchema.optional(),
+  changed: z.boolean().optional(),
+});
+export type LoopInspectCommit = z.infer<typeof loopInspectCommitSchema>;
 export const loopInspectResultSchema = z.strictObject({
   loopId: identifierSchema,
   project: z.strictObject({
@@ -259,6 +279,9 @@ export const loopInspectResultSchema = z.strictObject({
   }).nullable(),
   blockedReason: z.string().min(1).max(1024).nullable(),
   lastSequence: cursorSchema,
+  workspace: loopInspectWorkspaceSchema.nullable().optional(),
+  commit: loopInspectCommitSchema.nullable().optional(),
+  pendingEffectsTruncated: z.boolean().optional(),
 });
 export type LoopInspectResult = z.infer<typeof loopInspectResultSchema>;
 
@@ -341,7 +364,8 @@ export const loopFailureReasonSchema = z.enum([
   "CONTRACT_REVISION_MISMATCH", "STALE_EVIDENCE", "INCOMPLETE_EVIDENCE",
   "EMPTY_EVIDENCE", "MISSING_CHECK_EVIDENCE", "FAILED_CHECK",
   "MISSING_ACCEPTANCE_EVIDENCE", "UNMET_ACCEPTANCE", "NON_INDEPENDENT_REVIEW",
-  "INCOMPLETE_REVIEW", "REVIEW_REJECTED",
+  "INCOMPLETE_REVIEW", "REVIEW_REJECTED", "LOOP_NOT_FOUND", "MUTATION_CONFLICT",
+  "INTERNAL_ERROR", "SECRET_DETECTED",
 ]);
 export type LoopFailureReason = z.infer<typeof loopFailureReasonSchema>;
 
@@ -461,4 +485,142 @@ export function validateLoopResult(value: unknown): LoopResult {
   const parsed = loopResultSchema.safeParse(value);
   if (!parsed.success) invalidLoopEnvelope(value, "Invalid loop result");
   return parsed.data;
+}
+
+export type ActiveClientFrame = ClientFrame | LoopCommand;
+export type ActiveServerFrame = ServerFrame | LoopResult;
+export type ActiveFrameFor<D extends Direction> = D extends "client"
+  ? ActiveClientFrame
+  : ActiveServerFrame;
+
+function isLoopMethod(value: unknown): value is LoopMethod {
+  return typeof value === "string" && (LOOP_METHODS as readonly string[]).includes(value);
+}
+
+/** Validates legacy v1 frames and active loop command/result frames together. */
+export function validateActiveFrame<D extends Direction>(
+  value: unknown,
+  direction: D,
+): ActiveFrameFor<D> {
+  if (
+    direction === "client" || direction === "server"
+  ) {
+    const method = typeof value === "object" && value !== null && !Array.isArray(value)
+      ? (value as { method?: unknown }).method
+      : undefined;
+    if (isLoopMethod(method)) {
+      const loopFrame = direction === "client"
+        ? validateLoopCommand(value)
+        : validateLoopResult(value);
+      return loopFrame as ActiveFrameFor<D>;
+    }
+  }
+  return validateFrame(value, direction) as ActiveFrameFor<D>;
+}
+
+function checkActiveLimit(limit: number): void {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_FRAME_BYTES) {
+    throw new ProtocolError("INVALID_INPUT", "Invalid frame limit");
+  }
+}
+
+/** Encodes one bounded active frame (legacy v1 or loop) with newline framing. */
+export function encodeActiveFrame<D extends Direction>(
+  frame: ActiveFrameFor<D>,
+  direction: D,
+  maxBytes = MAX_FRAME_BYTES,
+): Buffer {
+  checkActiveLimit(maxBytes);
+  const json = JSON.stringify(validateActiveFrame(frame, direction));
+  if (Buffer.byteLength(json, "utf8") > maxBytes) {
+    throw new ProtocolError("INVALID_INPUT", "Frame too large");
+  }
+  return Buffer.from(json + "\n");
+}
+
+const activeDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Decodes one complete bounded active frame. */
+export function decodeActiveFrame<D extends Direction>(
+  bytes: Uint8Array,
+  direction: D,
+  maxBytes = MAX_FRAME_BYTES,
+): ActiveFrameFor<D> {
+  checkActiveLimit(maxBytes);
+  if (bytes.length - 1 > maxBytes) {
+    throw new ProtocolError("INVALID_INPUT", "Frame too large");
+  }
+  const cr = bytes.indexOf(13);
+  if (
+    bytes.indexOf(10) !== bytes.length - 1 || !bytes.length ||
+    (cr !== -1 && cr !== bytes.length - 2)
+  ) {
+    throw new ProtocolError("INVALID_INPUT", "Expected one complete frame");
+  }
+  let value: unknown;
+  try {
+    value = JSON.parse(activeDecoder.decode(bytes));
+  } catch {
+    throw new ProtocolError("INVALID_INPUT", "Invalid UTF-8 or JSON");
+  }
+  return validateActiveFrame(value, direction);
+}
+
+/** Bounded incremental reader for active frames, retaining M0 size limits. */
+export class ActiveFrameReader<D extends Direction> {
+  private buffer = Buffer.alloc(0);
+  private length = 0;
+  private closed = false;
+
+  constructor(private readonly direction: D, private readonly maxBytes = MAX_FRAME_BYTES) {
+    checkActiveLimit(maxBytes);
+  }
+
+  private append(part: Uint8Array): void {
+    const needed = this.length + part.length;
+    if (needed > this.buffer.length) {
+      const capacity = Math.max(needed, 256, this.buffer.length * 2);
+      const next = Buffer.alloc(Math.min(capacity, this.maxBytes + 1));
+      this.buffer.copy(next, 0, 0, this.length);
+      this.buffer = next;
+    }
+    this.buffer.set(part, this.length);
+    this.length = needed;
+  }
+
+  push(chunk: Uint8Array): ActiveFrameFor<D>[] {
+    if (this.closed) throw new ProtocolError("INVALID_INPUT", "Frame reader closed");
+    const frames: ActiveFrameFor<D>[] = [];
+    try {
+      let start = 0;
+      while (start < chunk.length) {
+        const lf = chunk.indexOf(10, start);
+        const end = lf === -1 ? chunk.length : lf;
+        if (this.length + end - start > this.maxBytes) {
+          throw new ProtocolError("INVALID_INPUT", "Frame too large");
+        }
+        if (lf === -1) {
+          this.append(chunk.subarray(start));
+          break;
+        }
+        let line = chunk.subarray(start, lf + 1);
+        if (this.length) {
+          this.append(line);
+          line = this.buffer.subarray(0, this.length);
+        }
+        frames.push(decodeActiveFrame(line, this.direction, this.maxBytes));
+        this.length = 0;
+        start = lf + 1;
+      }
+      return frames;
+    } catch (error) {
+      this.closed = true;
+      throw error;
+    }
+  }
+
+  finish(): void {
+    this.closed = true;
+    if (this.length) throw new ProtocolError("INVALID_INPUT", "Truncated frame");
+  }
 }

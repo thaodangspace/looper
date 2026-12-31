@@ -1,6 +1,9 @@
 import {
-  assertInstallation, decodeFrame, encodeFrame, FrameReader, MAX_FRAME_BYTES, negotiateHello,
-  ProtocolError, type ClientFrame, type Direction, type Frame, type ServerFrame,
+  ActiveFrameReader, assertInstallation, decodeActiveFrame, decodeFrame, encodeActiveFrame,
+  encodeFrame, FrameReader, HELLO_CAPABILITIES, LOOP_HELLO_OPT_IN, LOOP_METHODS, MAX_FRAME_BYTES,
+  negotiateHello, ProtocolError, validateActiveFrame, validateFrame,
+  type ActiveClientFrame, type ActiveServerFrame, type ClientFrame, type Direction,
+  type Frame, type ServerFrame,
 } from "@looper/protocol";
 import { describe, expect, test } from "vitest";
 
@@ -87,6 +90,10 @@ describe("v1 messages", () => {
       { ...hello, params: { ...hello.params, majors: Array(17).fill(1) } },
       { ...hello, params: { ...hello.params, client: "daemon" } },
       { ...hello, params: { ...hello.params, cursor: -1 } },
+      { ...hello, params: { ...hello.params, capabilities: "loop" } },
+      { ...hello, params: { ...hello.params, capabilities: ["loops"] } },
+      { ...hello, params: { ...hello.params, capabilities: ["loop", "loop"] } },
+      { ...hello, params: { ...hello.params, capabilities: [], extra: "canary" } },
       ...[-1, 0.5, Number.MAX_SAFE_INTEGER + 1, "1"].map((cursor) => ({ ...subscribe, params: { cursor } })),
     ]) rejected(value, "client");
   });
@@ -156,5 +163,132 @@ describe("bounded UTF-8 NDJSON", () => {
     expect(() => decodeFrame(truncated, "client")).toThrow(/complete/);
     expect(reader.push(truncated)).toEqual([]);
     expect(() => reader.finish()).toThrow(/Truncated/);
+  });
+});
+
+describe("active loop frames and capabilities", () => {
+  const listCommand: ActiveClientFrame = {
+    v: 1, id: "list-1", kind: "command", method: "loop.list", params: { limit: 50 },
+  };
+  const pauseCommand: ActiveClientFrame = {
+    v: 1, id: "pause-1", kind: "command", method: "loop.pause",
+    params: { loopId: "loop-1", expectedRevision: 2 }, key: "pause-key-1",
+  };
+  const pauseResult: ActiveServerFrame = {
+    v: 1, id: "pause-1", kind: "result", method: "loop.pause",
+    result: { loopId: "loop-1", revision: 3, desired: "paused", observed: "pausing" },
+  };
+  const listResult: ActiveServerFrame = {
+    v: 1, id: "list-1", kind: "result", method: "loop.list",
+    result: { loops: [], lastSequence: 0 },
+  };
+
+  test("round trips legacy and loop frames through the active codec", () => {
+    expect(validateActiveFrame(listCommand, "client")).toMatchObject({ method: "loop.list" });
+    expect(validateActiveFrame(status, "client")).toEqual(status);
+    expect(validateActiveFrame(subscribed, "server")).toEqual(subscribed);
+    for (const [direction, frame] of [
+      ["client", listCommand], ["client", pauseCommand], ["client", status],
+      ["server", pauseResult], ["server", listResult], ["server", snapshot],
+    ] as const) {
+      const encoded = encodeActiveFrame(frame, direction);
+      expect(decodeActiveFrame(encoded, direction)).toEqual(validateActiveFrame(frame, direction));
+      expect(encodeActiveFrame(decodeActiveFrame(encoded, direction), direction)).toEqual(encoded);
+    }
+    const bytes = encodeActiveFrame(pauseResult, "server");
+    const reader = new ActiveFrameReader<"server">("server");
+    expect(reader.push(bytes.subarray(0, 5))).toEqual([]);
+    expect(reader.push(bytes.subarray(5))).toEqual([pauseResult]);
+    const mixed = Buffer.concat([encodeActiveFrame(event, "server"), bytes]);
+    const mixedReader = new ActiveFrameReader<"server">("server");
+    expect(mixedReader.push(mixed)).toEqual([event, pauseResult]);
+    mixedReader.finish();
+  });
+
+  test("rejects malformed, wrong-direction, unsupported and incompatible active frames", () => {
+    const invalidPauseResult = {
+      v: 1, id: "pause-1", kind: "result", method: "loop.pause",
+      result: { loopId: "loop-1", revision: 3, desired: "paused", observed: "active" },
+    };
+    for (const [value, direction, code] of [
+      [pauseResult, "client", "INVALID_INPUT"],
+      [listCommand, "server", "INVALID_INPUT"],
+      [{ ...listCommand, method: "loop.amend" }, "client", "INVALID_INPUT"],
+      [{ ...pauseCommand, key: undefined }, "client", "INVALID_INPUT"],
+      [{ ...pauseCommand, params: { loopId: "loop-1", expectedRevision: -1 } }, "client", "INVALID_INPUT"],
+      [invalidPauseResult, "server", "INVALID_INPUT"],
+      [{ ...listCommand, v: 2 }, "client", "INCOMPATIBLE"],
+      [{ ...pauseResult, v: 2 }, "server", "INCOMPATIBLE"],
+    ] as const) {
+      expect(() => validateActiveFrame(value, direction))
+        .toThrow(expect.objectContaining({ name: "ProtocolError", code }));
+      const bytes = Buffer.from(JSON.stringify(value) + "\n");
+      expect(() => decodeActiveFrame(bytes, direction)).toThrow(ProtocolError);
+    }
+    expect(() => decodeActiveFrame(Buffer.from("{canary\n"), "client")).toThrow(ProtocolError);
+    expect(() => decodeActiveFrame(Buffer.from("{canary\n"), "client")).not.toThrow(/canary/);
+    const large = { ...listResult, result: { loops: [], lastSequence: 0, padding: "x".repeat(200) } };
+    const bytes = Buffer.from(JSON.stringify(large) + "\n");
+    expect(() => decodeActiveFrame(bytes, "server", 64)).toThrow(/too large/);
+    expect(() => encodeActiveFrame(listResult, "server", 0)).toThrow(/limit/);
+  });
+
+  test("validates additive config binding and explicit truncation fields", () => {
+    const startCommand: ActiveClientFrame = {
+      v: 1, id: "start-cfg-1", kind: "command", method: "loop.start", key: "start-cfg-key",
+      params: {
+        projectPath: "/tmp/project",
+        source: { kind: "plain" },
+        confirmedDigest: "a".repeat(64),
+        configDigest: "b".repeat(64),
+        confirm: true,
+      },
+    };
+    expect(validateActiveFrame(startCommand, "client")).toMatchObject({ method: "loop.start" });
+    for (const bad of [
+      { ...startCommand, params: { ...startCommand.params, configDigest: "abc" } },
+      { ...startCommand, params: { ...startCommand.params, configDigest: "z".repeat(64) } },
+    ]) {
+      expect(() => validateActiveFrame(bad, "client")).toThrow(ProtocolError);
+    }
+    const truncatedList = {
+      ...listResult,
+      result: { loops: [], lastSequence: 0, truncated: true },
+    } satisfies ActiveServerFrame;
+    expect(decodeActiveFrame(encodeActiveFrame(truncatedList, "server"), "server"))
+      .toEqual(truncatedList);
+    expect(() => validateActiveFrame({
+      ...listResult,
+      result: { loops: [], lastSequence: 0, truncated: "yes" },
+    }, "server")).toThrow(ProtocolError);
+  });
+
+  test("negotiates additive loop capabilities only on explicit opt-in and keeps the default subset compatible", () => {
+    const optedHello = {
+      ...hello,
+      params: { ...hello.params, capabilities: [LOOP_HELLO_OPT_IN] },
+    } satisfies ClientFrame;
+    expect(validateActiveFrame(optedHello, "client")).toEqual(optedHello);
+    const extended = negotiateHello(optedHello.params, installation, {
+      capabilities: HELLO_CAPABILITIES,
+    });
+    expect(extended.capabilities).toEqual([
+      "daemon.status", "events.subscribe",
+      "loop.preview", "loop.start", "loop.list", "loop.inspect", "loop.logs",
+      "loop.pause", "loop.resume", "loop.stop",
+    ]);
+    expect(negotiateHello(optedHello.params, installation).capabilities)
+      .toEqual([...HELLO_CAPABILITIES]);
+    for (const method of LOOP_METHODS) expect(extended.capabilities).toContain(method);
+    expect(negotiateHello(hello.params, installation, {
+      capabilities: HELLO_CAPABILITIES,
+    }).capabilities).toEqual(["daemon.status", "events.subscribe"]);
+    expect(negotiateHello(hello.params, installation).capabilities)
+      .toEqual(["daemon.status", "events.subscribe"]);
+    const activeWelcome = { ...welcome, result: extended } satisfies ServerFrame;
+    const roundTrip = decodeActiveFrame(encodeActiveFrame(activeWelcome, "server"), "server");
+    expect(roundTrip).toEqual(activeWelcome);
+    rejected({ ...welcome, result: { ...welcome.result, capabilities: ["daemon.status", "loop.amend"] } }, "server");
+    rejected({ ...welcome, result: { ...welcome.result, capabilities: ["daemon.status", "daemon.status"] } }, "server");
   });
 });

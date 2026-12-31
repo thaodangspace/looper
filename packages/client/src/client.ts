@@ -1,8 +1,14 @@
+import { createHash } from "node:crypto";
+import net, { type Socket } from "node:net";
 import { isAbsolute } from "node:path";
 import {
-  assertInstallation, installationSchema, ProtocolError,
-  type ClientFrame, type DaemonStatus, type EventFrame, type Hello,
-  type Installation,
+  ActiveFrameReader, assertInstallation, encodeActiveFrame, installationSchema, LOOP_HELLO_OPT_IN,
+  ProtocolError,
+  type ActiveClientFrame, type ActiveServerFrame, type ClientFrame, type DaemonStatus,
+  type EventFrame, type Hello, type Installation, type LoopInspectResult, type LoopListResult,
+  type LoopLogsResult, type LoopMethod, type LoopPauseResult, type LoopPreviewParams,
+  type LoopPreviewResult, type LoopResumeResult, type LoopStartParams, type LoopStartResult,
+  type LoopStopResult,
 } from "@looper/protocol";
 import {
   ClientError, Connection, DEFAULT_REQUEST_DEADLINE_MS, resolveDeadline,
@@ -37,6 +43,28 @@ export interface EventSubscription extends AsyncIterable<EventFrame> {
   [Symbol.asyncIterator](): AsyncIterator<EventFrame>;
 }
 
+export interface LoopMutationOptions extends RequestOptions {
+  /** Explicit mutation key for receipt-first replay or conflict tests. */
+  readonly key?: string;
+}
+
+export interface LoopListParamsInput {
+  readonly projectId?: string;
+  readonly limit?: number;
+}
+
+export interface LoopLogsParamsInput {
+  readonly loopId: string;
+  readonly cursor?: number;
+  readonly limit?: number;
+}
+
+export interface LoopStopParamsInput {
+  readonly loopId: string;
+  readonly expectedRevision: number;
+  readonly emergency?: boolean;
+}
+
 export interface LooperClient {
   readonly socketPath: string;
   readonly installation: Installation;
@@ -46,6 +74,56 @@ export interface LooperClient {
   subscribe(cursor: number, options?: SubscriptionOptions): Promise<EventSubscription>;
   reconnect(options?: RequestOptions): Promise<void>;
   close(): Promise<void>;
+  previewLoop(params: LoopPreviewParams, options?: RequestOptions): Promise<LoopPreviewResult>;
+  startLoop(params: LoopStartParams, options?: LoopMutationOptions): Promise<LoopStartResult>;
+  listLoops(params?: LoopListParamsInput, options?: RequestOptions): Promise<LoopListResult>;
+  inspectLoop(
+    params: { readonly loopId: string },
+    options?: RequestOptions,
+  ): Promise<LoopInspectResult>;
+  readLoopLogs(
+    params: LoopLogsParamsInput,
+    options?: RequestOptions,
+  ): Promise<LoopLogsResult>;
+  pauseLoop(
+    params: { readonly loopId: string; readonly expectedRevision: number },
+    options?: LoopMutationOptions,
+  ): Promise<LoopPauseResult>;
+  resumeLoop(
+    params: { readonly loopId: string; readonly expectedRevision: number },
+    options?: LoopMutationOptions,
+  ): Promise<LoopResumeResult>;
+  stopLoop(
+    params: LoopStopParamsInput,
+    options?: LoopMutationOptions,
+  ): Promise<LoopStopResult>;
+}
+
+interface LoopResultMap {
+  readonly "loop.preview": LoopPreviewResult;
+  readonly "loop.start": LoopStartResult;
+  readonly "loop.list": LoopListResult;
+  readonly "loop.inspect": LoopInspectResult;
+  readonly "loop.logs": LoopLogsResult;
+  readonly "loop.pause": LoopPauseResult;
+  readonly "loop.resume": LoopResumeResult;
+  readonly "loop.stop": LoopStopResult;
+}
+const MUTATION_METHODS: ReadonlySet<LoopMethod> = new Set([
+  "loop.start", "loop.pause", "loop.resume", "loop.stop",
+]);
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).filter((key) => record[key] !== undefined).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${stableStringify(record[key])}`).join(",")}}`;
+}
+
+function defaultMutationKey(method: LoopMethod, params: unknown): string {
+  const digest = createHash("sha256").update(stableStringify(params), "utf8").digest("hex");
+  return `${method.replaceAll(".", "-")}-${digest.slice(0, 32)}`;
 }
 
 interface NormalizedClientOptions {
@@ -250,6 +328,7 @@ class Client implements LooperClient {
   private closedFlag = false;
   private closePromise: Promise<void> | undefined;
   private sequence = 0;
+  private readonly loopSockets = new Set<Socket>();
 
   constructor(private readonly options: NormalizedClientOptions) {}
 
@@ -277,7 +356,7 @@ class Client implements LooperClient {
     return this.closedFlag;
   }
 
-  private nextId(method: ClientFrame["method"]): string {
+  nextId(method: string): string {
     this.sequence += 1;
     return `${method.replaceAll(".", "-")}-${this.sequence}`;
   }
@@ -422,6 +501,353 @@ class Client implements LooperClient {
       });
     }
     return response.result;
+  }
+
+  private async loopRequest<M extends LoopMethod>(
+    method: M,
+    params: Record<string, unknown>,
+    options: LoopMutationOptions = {},
+  ): Promise<LoopResultMap[M]> {
+    this.assertOpen();
+    const deadlineMs = resolveDeadline(options.deadlineMs, this.options.deadlineMs);
+    let key: string | undefined;
+    if (MUTATION_METHODS.has(method)) {
+      key = options.key ?? defaultMutationKey(method, params);
+      if (typeof key !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(key)) {
+        throw new ClientError("INVALID_INPUT", "Invalid mutation key");
+      }
+    }
+    const requestId = this.nextId(method);
+    const helloId = this.nextId("hello");
+    const errorMethod = method as unknown as ClientFrame["method"];
+    const helloFrame = {
+      v: 1,
+      id: helloId,
+      kind: "command",
+      method: "hello",
+      params: {
+        majors: [1],
+        client: this.options.client,
+        installation: { ...this.options.installation },
+        capabilities: [LOOP_HELLO_OPT_IN],
+      },
+    } as ActiveClientFrame;
+    const commandFrame = {
+      v: 1,
+      id: requestId,
+      kind: "command",
+      method,
+      params,
+      ...(key === undefined ? {} : { key }),
+    } as ActiveClientFrame;
+    let helloBytes: Buffer;
+    let commandBytes: Buffer;
+    try {
+      helloBytes = encodeActiveFrame(helloFrame, "client", this.options.maxFrameBytes);
+      commandBytes = encodeActiveFrame(commandFrame, "client", this.options.maxFrameBytes);
+    } catch {
+      throw new ClientError("INVALID_INPUT", "Invalid request frame", {
+        retryable: false,
+        requestId,
+        method: errorMethod,
+      });
+    }
+    if (this.closedFlag) {
+      throw new ClientError("CLOSED", "Client is closed", { retryable: false });
+    }
+    const socket = net.createConnection({ path: this.options.socketPath });
+    this.loopSockets.add(socket);
+    const reader = new ActiveFrameReader<"server">("server", this.options.maxFrameBytes);
+    const queue: ActiveServerFrame[] = [];
+    let waiter: { resolve: (frame: ActiveServerFrame) => void; reject: (error: ClientError) => void } | undefined;
+    let failure: ClientError | undefined;
+    let commandSent = false;
+    const rejectPending = (error: ClientError): void => {
+      if (failure !== undefined) return;
+      failure = error;
+      if (waiter !== undefined) {
+        const pending = waiter;
+        waiter = undefined;
+        pending.reject(error);
+      }
+      socket.destroy();
+    };
+    const onData = (chunk: Buffer): void => {
+      if (failure !== undefined) return;
+      try {
+        for (const frame of reader.push(chunk)) {
+          if (waiter !== undefined) {
+            const pending = waiter;
+            waiter = undefined;
+            pending.resolve(frame);
+          } else {
+            queue.push(frame);
+          }
+        }
+      } catch {
+        rejectPending(new ClientError("INVALID_RESPONSE", "Invalid server frame", {
+          retryable: false,
+          requestId,
+          method: errorMethod,
+        }));
+      }
+    };
+    const onError = (): void => {
+      rejectPending(new ClientError(
+        commandSent ? "UNKNOWN_OUTCOME" : "UNAVAILABLE",
+        commandSent
+          ? "Connection closed before response; outcome unknown"
+          : "Daemon is unavailable",
+        { retryable: !commandSent, requestId, method: errorMethod },
+      ));
+    };
+    const onClose = (): void => {
+      if (failure !== undefined) return;
+      if (this.closedFlag) {
+        rejectPending(new ClientError("CLOSED", "Client is closed", { retryable: false }));
+        return;
+      }
+      rejectPending(new ClientError(
+        commandSent ? "UNKNOWN_OUTCOME" : "UNAVAILABLE",
+        commandSent
+          ? "Connection closed before response; outcome unknown"
+          : "Daemon is unavailable",
+        { retryable: !commandSent, requestId, method: errorMethod },
+      ));
+    };
+    const onAbort = (): void => {
+      rejectPending(new ClientError("CLOSED", "Client is closed", { retryable: false }));
+    };
+    socket.on("data", onData);
+    socket.on("error", onError);
+    socket.on("close", onClose);
+    this.closeController.signal.addEventListener("abort", onAbort, { once: true });
+    if (this.closeController.signal.aborted) onAbort();
+    const timer = setTimeout(() => {
+      rejectPending(new ClientError("DEADLINE", "Request deadline exceeded; outcome unknown", {
+        retryable: false,
+        requestId,
+        method: errorMethod,
+      }));
+    }, deadlineMs);
+    timer.unref?.();
+    const nextFrame = (): Promise<ActiveServerFrame> => {
+      if (queue.length > 0) return Promise.resolve(queue.shift()!);
+      if (failure !== undefined) return Promise.reject(failure);
+      return new Promise<ActiveServerFrame>((resolve, reject) => {
+        waiter = { resolve, reject };
+      });
+    };
+    const waitForId = async (
+      id: string,
+    ): Promise<Extract<ActiveServerFrame, { kind: "result" | "error" }>> => {
+      for (;;) {
+        const frame = await nextFrame();
+        if (frame.kind === "event") continue;
+        if (frame.id !== id) {
+          throw new ClientError("INVALID_RESPONSE", "Unexpected response id", {
+            retryable: false,
+            requestId: id,
+            method: errorMethod,
+          });
+        }
+        return frame;
+      }
+    };
+    const write = (bytes: Buffer): Promise<void> => new Promise<void>((resolve, reject) => {
+      const fail = (): void => {
+        reject(new ClientError(
+          commandSent ? "UNKNOWN_OUTCOME" : "UNAVAILABLE",
+          "Request write failed",
+          { retryable: false, requestId, method: errorMethod },
+        ));
+      };
+      try {
+        socket.write(bytes, (error?: Error | null) => {
+          if (error) fail();
+          else resolve();
+        });
+      } catch {
+        fail();
+      }
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const cleanup = (): void => {
+          socket.off("connect", onConnect);
+          socket.off("error", onEarlyError);
+          socket.off("close", onEarlyClose);
+        };
+        const onConnect = (): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve();
+        };
+        const onEarlyError = (): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ClientError("UNAVAILABLE", "Daemon is unavailable", { retryable: true }));
+        };
+        const onEarlyClose = (): void => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new ClientError("UNAVAILABLE", "Daemon is unavailable", { retryable: true }));
+        };
+        if (failure !== undefined) {
+          settled = true;
+          reject(failure);
+          return;
+        }
+        socket.once("connect", onConnect);
+        socket.once("error", onEarlyError);
+        socket.once("close", onEarlyClose);
+      });
+      if (failure !== undefined) throw failure;
+      await write(helloBytes);
+      const welcome = await waitForId(helloId);
+      if (welcome.kind === "error") {
+        throw new ClientError(welcome.error.code, welcome.error.message, {
+          retryable: welcome.error.retryable,
+          details: welcome.error.details,
+          requestId: helloId,
+          method: "hello",
+        });
+      }
+      if (welcome.method !== "hello") {
+        throw new ClientError("INVALID_RESPONSE", "Unexpected handshake response", {
+          retryable: false,
+          requestId: helloId,
+          method: "hello",
+        });
+      }
+      try {
+        assertInstallation(welcome.result.installation, this.options.installation);
+      } catch {
+        throw new ClientError("INCOMPATIBLE", "Installation mismatch", {
+          retryable: false,
+          requestId: helloId,
+          method: "hello",
+        });
+      }
+      if (welcome.result.major !== 1) {
+        throw new ClientError("INCOMPATIBLE", "Unsupported protocol major", {
+          retryable: false,
+          requestId: helloId,
+          method: "hello",
+        });
+      }
+      if (!welcome.result.capabilities.includes(method)) {
+        throw new ClientError("INCOMPATIBLE", "Loop capability is not supported", {
+          retryable: false,
+          requestId,
+          method: errorMethod,
+        });
+      }
+      commandSent = true;
+      await write(commandBytes);
+      const response = await waitForId(requestId);
+      if (response.kind === "error") {
+        throw new ClientError(response.error.code, response.error.message, {
+          retryable: response.error.retryable,
+          details: response.error.details,
+          requestId,
+          method: errorMethod,
+        });
+      }
+      if (response.method !== method) {
+        throw new ClientError("INVALID_RESPONSE", "Unexpected response method", {
+          retryable: false,
+          requestId,
+          method: errorMethod,
+        });
+      }
+      return response.result as LoopResultMap[M];
+    } finally {
+      clearTimeout(timer);
+      this.closeController.signal.removeEventListener("abort", onAbort);
+      socket.off("data", onData);
+      socket.off("error", onError);
+      socket.off("close", onClose);
+      socket.destroy();
+      this.loopSockets.delete(socket);
+    }
+  }
+
+  async previewLoop(
+    params: LoopPreviewParams,
+    options: RequestOptions = {},
+  ): Promise<LoopPreviewResult> {
+    return await this.loopRequest("loop.preview", params as unknown as Record<string, unknown>, options);
+  }
+
+  async startLoop(
+    params: LoopStartParams,
+    options: LoopMutationOptions = {},
+  ): Promise<LoopStartResult> {
+    return await this.loopRequest("loop.start", params as unknown as Record<string, unknown>, options);
+  }
+
+  async listLoops(
+    params: LoopListParamsInput = {},
+    options: RequestOptions = {},
+  ): Promise<LoopListResult> {
+    return await this.loopRequest("loop.list", {
+      ...(params.projectId === undefined ? {} : { projectId: params.projectId }),
+      limit: params.limit ?? 50,
+    }, options);
+  }
+
+  async inspectLoop(
+    params: { readonly loopId: string },
+    options: RequestOptions = {},
+  ): Promise<LoopInspectResult> {
+    return await this.loopRequest("loop.inspect", { loopId: params.loopId }, options);
+  }
+
+  async readLoopLogs(
+    params: LoopLogsParamsInput,
+    options: RequestOptions = {},
+  ): Promise<LoopLogsResult> {
+    return await this.loopRequest("loop.logs", {
+      loopId: params.loopId,
+      ...(params.cursor === undefined ? {} : { cursor: params.cursor }),
+      limit: params.limit ?? 50,
+    }, options);
+  }
+
+  async pauseLoop(
+    params: { readonly loopId: string; readonly expectedRevision: number },
+    options: LoopMutationOptions = {},
+  ): Promise<LoopPauseResult> {
+    return await this.loopRequest("loop.pause", {
+      loopId: params.loopId,
+      expectedRevision: params.expectedRevision,
+    }, options);
+  }
+
+  async resumeLoop(
+    params: { readonly loopId: string; readonly expectedRevision: number },
+    options: LoopMutationOptions = {},
+  ): Promise<LoopResumeResult> {
+    return await this.loopRequest("loop.resume", {
+      loopId: params.loopId,
+      expectedRevision: params.expectedRevision,
+    }, options);
+  }
+
+  async stopLoop(
+    params: LoopStopParamsInput,
+    options: LoopMutationOptions = {},
+  ): Promise<LoopStopResult> {
+    return await this.loopRequest("loop.stop", {
+      loopId: params.loopId,
+      expectedRevision: params.expectedRevision,
+      emergency: params.emergency ?? false,
+    }, options);
   }
 
   async subscribe(cursor: number, options: RequestOptions = {}): Promise<EventSubscription> {
@@ -583,6 +1009,14 @@ class Client implements LooperClient {
     if (this.closePromise !== undefined) return this.closePromise;
     this.closedFlag = true;
     this.closeController.abort();
+    for (const socket of this.loopSockets) {
+      try {
+        socket.destroy();
+      } catch {
+        // The socket is already closed.
+      }
+    }
+    this.loopSockets.clear();
     const active = this.activeSubscription;
     this.activeSubscription = undefined;
     active?.close();

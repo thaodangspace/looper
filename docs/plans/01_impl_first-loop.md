@@ -101,6 +101,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/unit/context.test.ts tes
 
 ## Phase 6 — Evidence and commit
 
+Locked at: 9ca2d481a44f55ec0cfbb2bdc061bf29feb3f5af — 2026-12-31
+
 Objective: bind success to reviewed changes. Depends on: 5. Read [engine](../architecture/execution-engine.md).
 
 Files: `P/core/src/verification.ts`, `P/daemon/src/{verify,git/commit,storage/migrations,storage/evidence}.ts`, `tests/integration/verification.test.ts`. For migration compatibility only, pin the v2 → v3 fixture in `tests/integration/workspace.test.ts` to the first three migrations and assert version 3 on that store, not on the latest global version. Verify the v3 → v4 upgrade separately in `verification.test.ts`. Additional regression gate after build: `pnpm exec vitest run tests/integration/workspace.test.ts tests/integration/admission.test.ts tests/unit/boundaries.test.ts`.
@@ -116,7 +118,7 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/verification
 
 Objective: join the loop and CLI. Depends on: 6. Read [interaction](../architecture/interaction.md).
 
-Files: `P/daemon/src/{main,server,runner,controls,preview,admission,storage/loops}.ts`, `P/client/src/client.ts`, `P/cli/src/{main,loops}.ts`, `tests/integration/first-loop.test.ts`, `tests/chaos/controls.test.ts`.
+Files: `P/daemon/src/{main,server,runner,controls,preview,admission,storage/loops}.ts`, `P/client/src/client.ts`, `P/cli/src/{main,loops}.ts`, `tests/integration/first-loop.test.ts`, `tests/chaos/controls.test.ts`. Also apply the M0 compatibility baseline above. Export the existing private `resolveTarget` from `P/cli/src/daemon.ts` for shared installation checks rather than duplicating them. Extend `P/daemon/src/storage/leases.ts` for transactional revocation only: M0–M1 storage has a revoked state but its existing helper only releases.
 
 Steps:
 1. Wire preview → confirmed start → reservation → worktree → attempt → checkpoint → verification → result. Bind preview to committed base, configuration and a manifest of excluded dirty paths. Reject a changed base or exclusion manifest until re-confirmed. A dirty checkout with explicit acceptance of its exclusions is valid; no uncommitted inputs are copied. Reuse command receipts. Continue from proven safe handoffs only; blocked on uncertain ownership or effects. Ensure no spin when exhausted.

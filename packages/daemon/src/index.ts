@@ -20,17 +20,21 @@ export {
 } from "./storage/migrations.js";
 export type { ApplyResult, JsonValue, ReceiptRecord } from "./storage/receipts.js";
 export type { EventInput, EventPage, StoredEvent } from "./storage/events.js";
-export type { OutboxIntent, OutboxIntentInput, OutboxStatus } from "./storage/outbox.js";
+export type {
+  OutboxIntent, OutboxIntentInput, OutboxLoopPage, OutboxStatus,
+} from "./storage/outbox.js";
 export * from "./preview.js";
 export {
   ATTEMPT_DISPATCH_KIND, ATTEMPT_DISPATCH_PREFIX, DEFAULT_DOMAIN_READ_LIMIT,
-  MAX_DOMAIN_READ_LIMIT,
+  LOOP_STATE_METADATA_PREFIX, MAX_DOMAIN_READ_LIMIT, loopStateMetadataKey,
   type AdmissionConstraintScope, type AdmissionOperations, type AdmissionRejection,
   type AdmissionRejectionReason, type AttemptRequest, type AttemptReserved,
   type DomainReader, type LeaseReleaseRejected, type LeaseReleased, type ReleaseLeaseInput,
   type ReleaseLeaseRejectionReason, type ReleaseLeaseResult, type ReserveAttemptInput,
   type ReserveAttemptResult, type SettleUsageInput, type SettleUsageResult, type StartGoalInput,
-  type StartGoalResult, type UsageDecision, type UsageInput, type UsageSettled,
+  type StartGoalResult, type TransitionLoopInput, type TransitionLoopResult,
+  type MarkLoopInterruptedInput, type MarkLoopInterruptedResult,
+  type UsageDecision, type UsageInput, type UsageSettled,
   type UsageSettlementRejected, type UsageSettlementRejectionReason,
 } from "./admission.js";
 export type {
@@ -140,3 +144,20 @@ export {
   type EvidenceReadBackend, type EvidenceReader, type EvidenceRecord,
   type JournalCommitInput, type RecordEvidenceInput,
 } from "./storage/evidence.js";
+export {
+  assertLoopResumeBinding, controlLoopCommand, controlLoopCommandWithOutcome,
+  inspectLoopCommand, listLoopCommand, LoopControlError, previewLoopCommand,
+  readLoopLogsCommand, startLoopCommand,
+  type ControlLoopOptions, type ControlLoopOutcome, type LoopControlCommand,
+  type LoopErrorCode, type StartLoopOutcome,
+} from "./controls.js";
+export {
+  LOOP_BINDING_METADATA_PREFIX, MAX_WORKER_RESOURCE_FILE_BYTES, WORKER_AUTH_FILE,
+  WORKER_HOME_SEGMENT, WORKER_MODELS_FILE, WORKER_RESOURCE_DIR_SEGMENTS,
+  WORKER_RESOURCES_FILE, LoopBindingError, LoopModelError, LoopSecretError,
+  assertLoopConfigBinding, computeLoopConfigBinding, createLoopRunner,
+  loadLoopWorkerResources, loopBindingMetadataKey, parseLoopBinding,
+  redactWithWorkerSecrets, workerHomeFor,
+  type LoopBindingRecord, type LoopConfigBinding, type LoopModelErrorReason,
+  type LoopRunner, type LoopRunnerOptions, type LoopWorkerResources, type LoopWorkerToolName,
+} from "./runner.js";

@@ -92,3 +92,17 @@ export function releaseLeaseRow(
   `).run(releasedAt, leaseId);
   if (Number(result.changes) !== 1) throw new Error("Lease release did not match an active lease");
 }
+
+/** Transactionally fences an active lease so no stale generation can continue. */
+export function revokeLeaseRow(
+  db: DatabaseSync,
+  leaseId: string,
+  revokedAt: string,
+): void {
+  assertId(leaseId, "lease id");
+  const result = db.prepare(`
+    UPDATE leases SET status = 'revoked', released_at = ?
+    WHERE lease_id = ? AND status = 'active'
+  `).run(revokedAt, leaseId);
+  if (Number(result.changes) !== 1) throw new Error("Lease revocation did not match an active lease");
+}

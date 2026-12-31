@@ -22,9 +22,13 @@ import {
   type GoalContractInput,
   type GoalDesiredState,
   type GoalEvent,
+  type GoalFact,
   type GoalObservedState,
+  type GoalRejectionReason,
+  type GoalState,
 } from "@looper/core";
 import type { EventInput } from "./storage/events.js";
+import { redactText } from "./redaction.js";
 import type { OutboxIntentInput } from "./storage/outbox.js";
 import { assertId, canonicalJson, StorageInputError, type JsonValue } from "./storage/receipts.js";
 import {
@@ -56,6 +60,54 @@ export const DEFAULT_DOMAIN_READ_LIMIT = 100;
 export const MAX_DOMAIN_READ_LIMIT = 500;
 export const ATTEMPT_DISPATCH_KIND = "attempt.dispatch";
 export const ATTEMPT_DISPATCH_PREFIX = "dispatch:";
+export const LOOP_STATE_METADATA_PREFIX = "loop.state.";
+const CONTROL_TEXT_REASON = /[\x00-\x1f\x7f]/;
+
+export function loopStateMetadataKey(loopId: string): string {
+  assertLoopId(loopId);
+  const key = `${LOOP_STATE_METADATA_PREFIX}${loopId}`;
+  if (key.length > 128) throw new StorageInputError("Invalid loop id for state metadata");
+  return key;
+}
+
+export interface TransitionLoopInput {
+  readonly loopId: string;
+  readonly event: GoalEvent;
+  readonly taskStatus?: TaskStatus;
+  readonly runStatus?: RunRecord["status"];
+}
+
+export type TransitionLoopResult =
+  | {
+    readonly accepted: true;
+    readonly loop: LoopRecord;
+    readonly facts: readonly GoalFact[];
+  }
+  | {
+    readonly accepted: false;
+    readonly reason: GoalRejectionReason;
+    readonly detail?: string;
+    readonly currentRevision: number;
+    readonly currentEpoch: number;
+  };
+
+export interface MarkLoopInterruptedInput {
+  readonly loopId: string;
+  readonly expectedRevision?: number;
+  readonly expectedEpoch?: number;
+  readonly reason: string;
+  readonly taskStatus?: TaskStatus;
+  readonly runStatus?: RunRecord["status"];
+}
+
+export type MarkLoopInterruptedResult =
+  | { readonly accepted: true; readonly loop: LoopRecord }
+  | {
+    readonly accepted: false;
+    readonly reason: "REVISION_CONFLICT" | "INVALID_TRANSITION";
+    readonly currentRevision: number;
+    readonly currentEpoch: number;
+  };
 
 export interface StartGoalInput {
   readonly loopId: string;
@@ -209,12 +261,16 @@ export type SettleUsageResult = UsageSettled | UsageSettlementRejected;
 
 export interface DomainReader {
   getLoop(loopId: string): LoopRecord | undefined;
+  getLoopByContract(projectId: string, contentDigest: string): LoopRecord | undefined;
   listLoops(limit?: number): readonly LoopRecord[];
   getContract(loopId: string, revision?: number): ContractRecord | undefined;
   getRun(runId: string): RunRecord | undefined;
   getTask(taskId: string): TaskRecord | undefined;
+  getTaskForLoop(loopId: string): TaskRecord | undefined;
   getAttempt(attemptId: string): AttemptRecord | undefined;
   listAttempts(filter?: AttemptFilter, limit?: number): readonly AttemptRecord[];
+  countAttemptsForTask(taskId: string): number;
+  nextAttemptOrdinal(taskId: string): number;
   getLease(leaseId: string): LeaseRecord | undefined;
   getLeaseForAttempt(attemptId: string): LeaseRecord | undefined;
   getActiveLease(): LeaseRecord | undefined;
@@ -231,11 +287,15 @@ export interface AdmissionOperations extends DomainReader {
   reserveAttempt(input: ReserveAttemptInput): ReserveAttemptResult;
   settleUsage(input: SettleUsageInput): SettleUsageResult;
   releaseLease(input: ReleaseLeaseInput): ReleaseLeaseResult;
+  transitionLoop(input: TransitionLoopInput): TransitionLoopResult;
+  markLoopInterrupted(input: MarkLoopInterruptedInput): MarkLoopInterruptedResult;
+  revokeActiveLease(loopId: string): LeaseRecord | null;
 }
 
 export interface AdmissionReadBackend {
   readonly loops: {
     getLoop(loopId: string): LoopRecord | undefined;
+    getLoopByContract(projectId: string, contentDigest: string): LoopRecord | undefined;
     listLoops(limit: number): LoopRecord[];
     getContract(loopId: string, revision: number): ContractRecord | undefined;
     getRun(runId: string): RunRecord | undefined;
@@ -243,6 +303,8 @@ export interface AdmissionReadBackend {
     getTaskForLoop(loopId: string): TaskRecord | undefined;
     getAttempt(attemptId: string): AttemptRecord | undefined;
     listAttempts(filter: AttemptFilter, limit: number): AttemptRecord[];
+    countAttemptsForTask(taskId: string): number;
+    nextAttemptOrdinal(taskId: string): number;
   };
   readonly leases: {
     get(leaseId: string): LeaseRecord | undefined;
@@ -263,6 +325,8 @@ export interface AdmissionReadBackend {
 
 export interface AdmissionBackend extends AdmissionReadBackend {
   now(): string;
+  getMetadata(key: string): string | undefined;
+  setMetadata(key: string, value: string): void;
   readonly storeRevision: number;
   readonly loops: AdmissionReadBackend["loops"] & {
     insertLoop(record: LoopRecord): void;
@@ -271,13 +335,13 @@ export interface AdmissionBackend extends AdmissionReadBackend {
     insertRun(record: RunRecord): void;
     insertTask(record: TaskRecord): void;
     updateTaskStatus(taskId: string, status: TaskStatus, updatedAt: string): void;
+    updateRunStatus(runId: string, status: RunRecord["status"], updatedAt: string): void;
     insertAttempt(record: AttemptRecord): void;
-    nextAttemptOrdinal(taskId: string): number;
-    countAttemptsForTask(taskId: string): number;
   };
   readonly leases: AdmissionReadBackend["leases"] & {
     insert(record: LeaseRecord): void;
     release(leaseId: string, releasedAt: string): void;
+    revoke(leaseId: string, revokedAt: string): void;
   };
   readonly ledger: AdmissionReadBackend["ledger"] & {
     insertReservation(record: ReservationRecord): void;
@@ -454,6 +518,13 @@ function createReader(backend: AdmissionReadBackend): DomainReader {
     getLoop(loopId) {
       return backend.loops.getLoop(assertLoopId(loopId));
     },
+    getLoopByContract(projectId, contentDigest) {
+      assertId(projectId, "project id");
+      if (typeof contentDigest !== "string" || !/^[0-9a-f]{64}$/.test(contentDigest)) {
+        throw new StorageInputError("Invalid content digest");
+      }
+      return backend.loops.getLoopByContract(projectId, contentDigest);
+    },
     listLoops(limit) {
       return backend.loops.listLoops(readLimit(limit));
     },
@@ -474,12 +545,23 @@ function createReader(backend: AdmissionReadBackend): DomainReader {
       assertId(taskId, "task id");
       return backend.loops.getTask(taskId);
     },
+    getTaskForLoop(loopId) {
+      return backend.loops.getTaskForLoop(assertLoopId(loopId));
+    },
     getAttempt(attemptId) {
       assertId(attemptId, "attempt id");
       return backend.loops.getAttempt(attemptId);
     },
     listAttempts(filter, limit) {
       return backend.loops.listAttempts(validateAttemptFilter(filter), readLimit(limit));
+    },
+    countAttemptsForTask(taskId) {
+      assertId(taskId, "task id");
+      return backend.loops.countAttemptsForTask(taskId);
+    },
+    nextAttemptOrdinal(taskId) {
+      assertId(taskId, "task id");
+      return backend.loops.nextAttemptOrdinal(taskId);
     },
     getLease(leaseId) {
       assertId(leaseId, "lease id");
@@ -521,6 +603,261 @@ function createReader(backend: AdmissionReadBackend): DomainReader {
 /** Typed read operations shared by Store and transaction contexts. */
 export function createDomainReader(backend: AdmissionReadBackend): DomainReader {
   return createReader(backend);
+}
+
+const GOAL_EXTRA_KEYS = [
+  "confirmation", "waiting", "blocked", "stop", "candidate", "lastEvidence", "completion",
+] as const;
+
+function stateExtras(state: GoalState): Record<string, unknown> {
+  const extras: Record<string, unknown> = {};
+  for (const key of GOAL_EXTRA_KEYS) {
+    const value = state[key];
+    if (value !== undefined) extras[key] = value;
+  }
+  extras.fencedEffects = [...state.fencedEffects];
+  return extras;
+}
+
+function writeGoalStateExtras(backend: AdmissionBackend, state: GoalState): void {
+  backend.setMetadata(
+    loopStateMetadataKey(state.loopId),
+    canonicalJson(stateExtras(state)),
+  );
+}
+
+function readGoalStateExtras(
+  backend: AdmissionBackend,
+  loopId: string,
+): Partial<GoalState> {
+  const raw = backend.getMetadata(loopStateMetadataKey(loopId));
+  if (raw === undefined) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new StorageInputError("Stored loop state is invalid");
+  }
+  if (!isRecord(parsed)) throw new StorageInputError("Stored loop state is invalid");
+  const extras: Record<string, unknown> = {};
+  for (const key of GOAL_EXTRA_KEYS) {
+    if (parsed[key] !== undefined) extras[key] = parsed[key];
+  }
+  if (Array.isArray(parsed.fencedEffects)) extras.fencedEffects = parsed.fencedEffects;
+  return extras as Partial<GoalState>;
+}
+
+function goalStateForLoop(backend: AdmissionBackend, loop: LoopRecord): GoalState {
+  const contractRecord = backend.loops.getContract(loop.loopId, loop.contractRevision);
+  if (contractRecord === undefined) throw new StorageInputError("Loop contract is missing");
+  const extras = readGoalStateExtras(backend, loop.loopId);
+  return {
+    loopId: loop.loopId,
+    revision: loop.revision,
+    contract: contractRecord.contract,
+    desired: loop.desired,
+    observed: loop.observed,
+    ...extras,
+    fencedEffects: Array.isArray(extras.fencedEffects) ? extras.fencedEffects : [],
+  } as GoalState;
+}
+
+function applyTaskAndRunStatus(
+  backend: AdmissionBackend,
+  loopId: string,
+  timestamp: string,
+  input: { readonly taskStatus?: TaskStatus; readonly runStatus?: RunRecord["status"] },
+): void {
+  if (input.taskStatus === undefined && input.runStatus === undefined) return;
+  const task = backend.loops.getTaskForLoop(loopId);
+  if (task === undefined) throw new StorageInputError("Goal loop task is missing");
+  if (input.taskStatus !== undefined) {
+    backend.loops.updateTaskStatus(task.taskId, input.taskStatus, timestamp);
+  }
+  if (input.runStatus !== undefined) {
+    backend.loops.updateRunStatus(task.runId, input.runStatus, timestamp);
+  }
+}
+
+function compactEventData(values: Record<string, unknown>): JsonValue {
+  return JSON.parse(canonicalJson(compactJson(values))) as JsonValue;
+}
+
+function transitionLoop(
+  backend: AdmissionBackend,
+  input: TransitionLoopInput,
+): TransitionLoopResult {
+  const record = assertObject(input, "transition loop input", [
+    "loopId", "event", "taskStatus", "runStatus",
+  ]);
+  const loopId = assertLoopId(record.loopId);
+  if (!isRecord(record.event)) throw new StorageInputError("Invalid goal event");
+  const loop = backend.loops.getLoop(loopId);
+  if (loop === undefined) throw new StorageInputError("Loop was not found");
+  const state = goalStateForLoop(backend, loop);
+  const transition = transitionGoal(state, record.event as unknown as GoalEvent);
+  if (!transition.accepted) {
+    return {
+      accepted: false,
+      reason: transition.reason ?? "INVALID_EVENT",
+      ...(transition.detail === undefined ? {} : { detail: transition.detail }),
+      currentRevision: loop.revision,
+      currentEpoch: loop.epoch,
+    };
+  }
+  const timestamp = backend.now();
+  const updatedLoop: LoopRecord = {
+    ...loop,
+    desired: transition.state.desired,
+    observed: transition.state.observed,
+    revision: transition.state.revision,
+    updatedAt: timestamp,
+  };
+  backend.loops.updateLoop(updatedLoop);
+  writeGoalStateExtras(backend, transition.state);
+  applyTaskAndRunStatus(backend, loopId, timestamp, {
+    ...(record.taskStatus === undefined ? {} : { taskStatus: record.taskStatus as TaskStatus }),
+    ...(record.runStatus === undefined
+      ? {}
+      : { runStatus: record.runStatus as RunRecord["status"] }),
+  });
+  const event = record.event as unknown as GoalEvent;
+  for (const fact of transition.facts) {
+    const type = fact.type === "candidate.handoff" ? "worker.handoff" : fact.type;
+    backend.emit({
+      type,
+      correlationId: loopId,
+      causationId: loopId,
+      data: compactEventData({
+        ...fact,
+        ...(event.type === "worker.handoff"
+          ? {
+            candidateDigest: event.candidateDigest,
+            claimedSuccess: event.claimedSuccess,
+          }
+          : {}),
+        ...(event.type === "goal.block" ? { reason: event.reason } : {}),
+      }),
+    });
+  }
+  for (const effect of transition.effects) {
+    backend.enqueue({
+      key: effect.key,
+      kind: effect.kind,
+      payload: JSON.parse(canonicalJson(effect.payload)) as JsonValue,
+    });
+  }
+  return { accepted: true, loop: updatedLoop, facts: transition.facts };
+}
+
+function markLoopInterrupted(
+  backend: AdmissionBackend,
+  input: MarkLoopInterruptedInput,
+): MarkLoopInterruptedResult {
+  const record = assertObject(input, "mark loop interrupted input", [
+    "loopId", "expectedRevision", "expectedEpoch", "reason", "taskStatus", "runStatus",
+  ]);
+  const loopId = assertLoopId(record.loopId);
+  if (typeof record.reason !== "string" || record.reason.trim().length === 0 ||
+      record.reason.length > 4096 || CONTROL_TEXT_REASON.test(record.reason)) {
+    throw new StorageInputError("Invalid loop interruption reason");
+  }
+  const reason = redactText(record.reason).replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 1024);
+  if (reason.length === 0) throw new StorageInputError("Invalid loop interruption reason");
+  const loop = backend.loops.getLoop(loopId);
+  if (loop === undefined) throw new StorageInputError("Loop was not found");
+  const expectedRevision = record.expectedRevision === undefined
+    ? undefined
+    : assertNonNegativeInt(record.expectedRevision, "expected revision");
+  const expectedEpoch = record.expectedEpoch === undefined
+    ? undefined
+    : assertNonNegativeInt(record.expectedEpoch, "expected epoch");
+  if (expectedRevision !== undefined && expectedRevision !== loop.revision) {
+    return {
+      accepted: false,
+      reason: "REVISION_CONFLICT",
+      currentRevision: loop.revision,
+      currentEpoch: loop.epoch,
+    };
+  }
+  if (expectedEpoch !== undefined && expectedEpoch !== loop.epoch) {
+    return {
+      accepted: false,
+      reason: "INVALID_TRANSITION",
+      currentRevision: loop.revision,
+      currentEpoch: loop.epoch,
+    };
+  }
+  if (loop.observed === "completed" || loop.observed === "stopped" ||
+      loop.observed === "blocked") {
+    return { accepted: true, loop };
+  }
+  const state = goalStateForLoop(backend, loop);
+  const newRevision = loop.revision + 1;
+  if (!Number.isSafeInteger(newRevision)) {
+    throw new StorageInputError("Loop revision overflow");
+  }
+  const nextState: GoalState = {
+    ...state,
+    revision: newRevision,
+    observed: "blocked",
+    blocked: Object.freeze({ reason }),
+    waiting: undefined,
+  };
+  const timestamp = backend.now();
+  const updatedLoop: LoopRecord = {
+    ...loop,
+    observed: "blocked",
+    revision: newRevision,
+    updatedAt: timestamp,
+  };
+  backend.loops.updateLoop(updatedLoop);
+  writeGoalStateExtras(backend, nextState);
+  applyTaskAndRunStatus(backend, loopId, timestamp, {
+    ...(record.taskStatus === undefined ? {} : { taskStatus: record.taskStatus as TaskStatus }),
+    ...(record.runStatus === undefined
+      ? {}
+      : { runStatus: record.runStatus as RunRecord["status"] }),
+  });
+  backend.emit({
+    type: "loop.interrupted",
+    correlationId: loopId,
+    causationId: loopId,
+    data: compactEventData({
+      loopId,
+      revision: newRevision,
+      desired: loop.desired,
+      observed: "blocked",
+      reason,
+    }),
+  });
+  return { accepted: true, loop: updatedLoop };
+}
+
+function revokeActiveLease(backend: AdmissionBackend, loopIdInput: string): LeaseRecord | null {
+  const loopId = assertLoopId(loopIdInput);
+  const active = backend.leases.getActive();
+  if (active === undefined || active.loopId !== loopId) return null;
+  const timestamp = backend.now();
+  backend.leases.revoke(active.leaseId, timestamp);
+  const revoked: LeaseRecord = {
+    ...active,
+    status: "revoked",
+    releasedAt: timestamp,
+  };
+  backend.emit({
+    type: "lease.revoked",
+    correlationId: active.leaseId,
+    causationId: loopId,
+    data: compactEventData({
+      loopId,
+      taskId: active.taskId,
+      attemptId: active.attemptId,
+      leaseId: active.leaseId,
+      epoch: active.epoch,
+    }),
+  });
+  return revoked;
 }
 
 function emitRejected(
@@ -667,6 +1004,7 @@ function startGoal(backend: AdmissionBackend, input: StartGoalInput): StartGoalR
   backend.loops.insertContract(contractRecord);
   backend.loops.insertRun(run);
   backend.loops.insertTask(task);
+  writeGoalStateExtras(backend, state);
   backend.emit({
     type: "goal.confirmed",
     correlationId: key ?? loopId,
@@ -1436,6 +1774,15 @@ export function createAdmissionOperations(backend: AdmissionBackend): AdmissionO
     },
     releaseLease(input) {
       return releaseLease(backend, input);
+    },
+    transitionLoop(input) {
+      return transitionLoop(backend, input);
+    },
+    markLoopInterrupted(input) {
+      return markLoopInterrupted(backend, input);
+    },
+    revokeActiveLease(loopId) {
+      return revokeActiveLease(backend, loopId);
     },
   };
 }

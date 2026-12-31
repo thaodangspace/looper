@@ -178,7 +178,7 @@ function mapSource(source: unknown): {
   reject("INVALID_CONTRACT");
 }
 
-function toContractView(contract: GoalContract): LoopContractView {
+export function toContractView(contract: GoalContract): LoopContractView {
   return {
     revision: contract.revision,
     source: contract.source,
