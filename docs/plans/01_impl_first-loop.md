@@ -143,3 +143,59 @@ Steps:
 3. Report exact interfaces and known recovery limitations for M2. Do not start self-hosting.
 
 Verification: `pnpm build && pnpm typecheck && pnpm test && pnpm test:simulation && pnpm test:integration && pnpm test:chaos` — green offline. Separately, only with configured consent and caps, `LOOPER_LIVE=1 pnpm test:e2e` proves A1.5. Missing authorization leaves the live gate open. Deliver M1 evidence.
+
+## Approved M1 remediation — execution rules
+
+The [review of `98dc09e`](../quality/m1-evidence.md#blocking-review-and-outstanding-regressions) blocks sign-off despite 215 passing offline tests. Remediate all nine findings in order R1 → R2 → R3 → R4 under the same specification, cross-cutting rules and phase contract. Do not rewrite the eight original locks. `P` still denotes `packages/`. Limit changes to the named files (including directly affected exports); preserve compatibility, negative controls and accounting. Each phase needs a failing regression or isolated reproduction, a positive control, independent verification and a scoped commit. Run only local synthetic fixtures in scrubbed environments. No external provider access, release, service, self-hosting or M2 work is authorized.
+
+## Phase R1 — Bind effective provider selection
+
+Objective: prevent SDK catalog fallback or configuration drift from bypassing confirmation for either role (ONE1/3, A1.1). Read the pinned Pi 1.12.0 model configuration and runtime implementation, [worker runtime](../architecture/worker-runtime.md) and the review reproduction.
+
+Files: `P/protocol/src/worker.ts`, `P/daemon/src/{runner,context,verify}.ts`, `P/worker/src/{resources,pi-adapter}.ts`, `tests/unit/protocol.test.ts`, `tests/integration/{pi-adapter,first-loop}.test.ts`. If needed, add a pure shared wire schema/helper `P/protocol/src/worker-binding.ts` and export through the protocol barrel.
+
+1. Reject invalid or ambiguous catalogs and unsupported modalities. Require explicit resource selection and reject SDK load/composition errors even when a built-in model exists. Resolve failures before any prompt, provider request, tool or retry. Never disclose raw SDK errors, secrets or configuration in diagnostics.
+2. Carry a strict non-secret binding from the existing confirmed configuration to the actual writer and reviewer forks. Verify the loaded profile and effective provider/model, endpoint, API, pricing, model flags and limits against that authorization in the worker. Prevent post-preflight drift; do not accept a new digest derived only from changed files. Keep the SDK worker-only, protocol independent and M0 wire behavior intact. Compatible low-level fixtures must not authorize fallback.
+3. Prove the bad sibling / built-in ID case without any possible external request. Include absent/invalid catalog, mismatched binding/changed settings and successful explicit loopback controls for both roles. Keep budget and settlement behavior intact.
+
+Verification: `pnpm build && pnpm exec vitest run tests/unit/protocol.test.ts tests/unit/boundaries.test.ts tests/integration/pi-adapter.test.ts tests/integration/first-loop.test.ts tests/integration/verification.test.ts`.
+
+## Phase R2 — Enforce CLI authorization and protect durable inputs
+
+Objective: reject conflicting start inputs and prevent source and key leaks (ONE1/6, I04/13). Read [interaction](../architecture/interaction.md) and [persistence](../architecture/persistence.md).
+
+Files: `P/cli/src/loops.ts`, `P/daemon/src/{controls,server,runner,admission,redaction,storage/database,storage/receipts}.ts`, `tests/integration/{cli,first-loop,daemon,storage}.test.ts`, `tests/chaos/controls.test.ts`.
+
+1. Reject `--contract` mixed with inline goal, checks, review, policy, model or limits before reading/sending a request, even with `--yes`. Preserve legitimate command options and plain starts.
+2. Do not persist raw start source (including YAML comments) as a receipt payload. Use safe exact request identity, protect mutation keys across start and controls and prevent secret-bearing correlations in receipts, metadata, logs, errors and subscriptions. Preserve exact receipt-first replay/conflict before mutable preflight, including compatible prior receipts, with no duplicate effects. Do not rewrite migrations or silently discard legacy data.
+3. Exercise opaque configured and recognizable canaries, stored SQLite/WAL bytes, event delivery and CLI rejection/positive controls. Explicitly report historical exposure limits.
+
+Verification: `pnpm build && pnpm exec vitest run tests/integration/cli.test.ts tests/integration/first-loop.test.ts tests/integration/daemon.test.ts tests/integration/storage.test.ts tests/chaos/controls.test.ts`.
+
+## Phase R3 — Contain tools and bound verification teardown
+
+Objective: prevent orphan writers, unsafe signaling and retry on unproven check containment (ONE3/4, I03/05/07). Read [worker runtime](../architecture/worker-runtime.md) and [invariants](../quality/invariants.md).
+
+Files: `P/daemon/src/{verify,workers,runner,controls}.ts`, `P/worker/src/{resources,pi-adapter}.ts`, `tests/integration/{verification,pi-adapter,first-loop}.test.ts`, `tests/chaos/{worker,controls}.test.ts`, `docs/architecture/worker-runtime.md`.
+
+1. Refuse the SDK's detached Bash tool in M1 until its descendants can be independently contained. Fail explicitly in daemon and worker; never silently alter the requested profile. Update the adapter's former Bash-positive fixture to use a supported explicit tool and add direct refusal coverage without losing the ambient-discovery and reviewer negatives. Document the restriction; trusted checks are not a sandbox.
+2. Bound check lifetime and pipe drain independently of leader exit. Never signal by unverified group ID. Verify exit/ownership, durably block and quarantine ambiguous containment rather than retrying or resuming unsafely. Handle short-lived successful commands and missing executables without assuming an unknown group is gone.
+3. Test inherited pipes after leader exit, missing ownership, safe timeouts, escalation, teardown, no new writer on uncertainty and normal success. Use bounded disposable descendants, not real services.
+
+Verification: `pnpm build && pnpm exec vitest run tests/integration/verification.test.ts tests/integration/pi-adapter.test.ts tests/integration/first-loop.test.ts tests/chaos/worker.test.ts tests/chaos/controls.test.ts`.
+
+## Phase R4 — Bind checks to deliverable content and redact their output
+
+Objective: prevent false verification from intermediate mutations, ignored inputs or moved HEAD, and exclude literal credentials from evidence (ONE2/5/6, I02/09/13). Read [Git lifecycle](../architecture/git-lifecycle.md) and [testing](../quality/testing-strategy.md).
+
+Files: `P/daemon/src/{verify,runner,redaction,git/commit,git/command,git/snapshot,storage/evidence}.ts`, optional new `P/daemon/src/git/verification-tree.ts`, `tests/integration/{verification,workspace,first-loop}.test.ts`, `tests/chaos/controls.test.ts`.
+
+1. Bind each targeted and full check to the exact candidate, not a batch. Verify the deliverable without worker-created ignored inputs (isolated materialization or equivalent fail-closed proof); guard candidate identity before and after each command. Preserve user and recovery data, check containment and mutation race tests. Reject modify/test/restore and ignored-only false passes.
+2. Require the authorized base HEAD and owned branch prior to verification and initial daemon commit; never label a worker-created commit unchanged. Preserve exact daemon CAS replay, journal reconciliation and post-commit checks. Test changed and unchanged controls.
+3. Redact configured opaque secrets as well as patterns before truncation, exposure or storage of both streams. Test split/chunk and truncation boundaries, evidence and persisted bytes. Do not add credentials to wire data or durable requests.
+
+Verification: `pnpm build && pnpm exec vitest run tests/integration/verification.test.ts tests/integration/workspace.test.ts tests/integration/first-loop.test.ts tests/chaos/controls.test.ts`.
+
+## Remediation exit
+
+After R4, independently repeat the [clean candidate procedure](../quality/testing-strategy.md#candidate-identity-and-isolation) with offline frozen install, build, typecheck, unit, simulation, integration, chaos and isolated missing-consent refusal. Obtain independent read-only security review of the entire M1 change and all nine regressions. Record candidate, locks, measured evidence, review disposition and remaining limitations in a subsequent documentation-only commit. A1.5 still requires separate explicit approval.
