@@ -61,6 +61,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/storage.test
 
 ## Phase 4 — Single-owner service
 
+Locked at: db2afc9f752a0396ee58c8514b180e0456bcb041 — 2026-12-31
+
 Objective: boot, recover and serve a bounded Unix socket. Depends on: 3. Read [service lifecycle](../architecture/service-lifecycle.md).
 
 Files: `P/daemon/src/{main,owner,server,health}.ts`, `tests/support/daemon.ts`, `tests/support/raw-client.ts`, `tests/integration/daemon.test.ts`.

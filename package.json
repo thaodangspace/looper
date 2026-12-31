@@ -8,7 +8,7 @@
     "node": "24.x"
   },
   "scripts": {
-    "build": "tsc -b",
+    "build": "tsc -b && node scripts/manifest.mjs",
     "typecheck": "tsc -b --force",
     "test": "vitest run --dir tests/unit",
     "test:integration": "vitest run --dir tests/integration"

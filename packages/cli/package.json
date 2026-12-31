@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "looper": "./dist/main.js"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -12,6 +15,7 @@
   "dependencies": {
     "@looper/client": "workspace:*",
     "@looper/protocol": "workspace:*",
-    "@looper/tui": "workspace:*"
+    "@looper/tui": "workspace:*",
+    "yaml": "2.9.1"
   }
 }
