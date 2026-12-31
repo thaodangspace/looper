@@ -76,6 +76,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/daemon.test.
 
 ## Phase 5 — Client and CLI
 
+Locked at: 629603f0d357b5055b932a53311fa16f4fa970e6 — 2026-12-31
+
 Objective: observe the running daemon from an independent terminal. Depends on: 4. Read [interaction](../architecture/interaction.md).
 
 Files: `P/client/src/{connection,client}.ts`, `P/cli/src/{main,daemon,output}.ts`, `scripts/manifest.mjs`, root `package.json`, `tests/integration/cli.test.ts`.

@@ -11,7 +11,9 @@
     "build": "tsc -b && node scripts/manifest.mjs",
     "typecheck": "tsc -b --force",
     "test": "vitest run --dir tests/unit",
-    "test:integration": "vitest run --dir tests/integration"
+    "test:simulation": "vitest run --dir tests/simulation",
+    "test:integration": "vitest run --dir tests/integration",
+    "test:chaos": "vitest run --dir tests/chaos"
   },
   "devDependencies": {
     "@looper/cli": "workspace:*",
