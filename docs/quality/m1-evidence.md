@@ -1,17 +1,85 @@
 # M1 first loop evidence
 
-Status: **M1 provisional offline gates passed with limitations; live acceptance
-A1.5 is pending and was not authorized or run. Level 0 only; self-hosting is
-NOT EVALUATED.** This evidence covers the Phase 8 provisional working tree on
-base commit `7dbe11abb3d26511bc502c9dfef34cd1b0fe0fc9` (2026-12-31). It is not a
-clean-candidate qualification, provider proof, approval, publication or
-promotion.
+Status: **M1 sign-off blocked by security review.** Candidate
+`98dc09eea5f4bb0d878017ca3923d0a7c9ab9585` passed the existing offline suites
+on 2026-12-31, but an independent offline probe confirmed that the effective
+model endpoint can differ from the confirmed endpoint. **Do not use real
+credentials or run live acceptance on this candidate.** A1.5 is pending, not
+authorized or run. Level 0 only; self-hosting NOT EVALUATED. The review
+findings below take precedence over the provisional test coverage tables.
 
 No live provider, model account, real credential, user Pi home, external
 network, service installation, remote publication, self-hosting or soak was
 used. Offline fixtures use disposable homes, local Git repositories and
-synthetic loopback HTTP servers only. Phase 8 did not touch the parent's dirty
-`docs/plans/01_impl_first-loop.md` Phase 7 lock.
+synthetic loopback HTTP servers only.
+
+## Clean candidate results
+
+The Pi plan-runner parent verified the exact SHA above in an independent
+`git clone --no-local --no-checkout` detached at that commit, with origin
+removed, no alternates, no initial `node_modules` or `dist`, and empty Git
+status before and after. Neither the source tree nor the pending Phase 8 lock
+was a test input. The verifier used `env -i`, disposable HOME, TMPDIR, Looper
+home and Pi directories, disabled global/system Git configuration and package
+lifecycle scripts, and the local offline pnpm store. Environment as listed
+below; Git 2.54.0 (Apple Git-157). Timings are `/usr/bin/time -p` wall seconds,
+13:22:15–13:23:48 UTC. The seed list below applies to this rerun.
+
+| Command | Wall | Result |
+|---|---:|---|
+| `pnpm install --frozen-lockfile --offline --ignore-scripts` | 1.18 s | 168 reused, 0 downloaded |
+| `pnpm build` | 14.84 s | Clean build and manifest |
+| `pnpm typecheck` | 14.47 s | Strict checks passed |
+| `pnpm test` | 0.81 s | 56 passed, 5 files |
+| `pnpm test:simulation` | 0.67 s | 11 passed, 2 files |
+| `pnpm test:integration` | 36.13 s | 115 passed, 8 files |
+| `pnpm test:chaos` | 24.11 s | 33 passed, 4 files |
+
+All seven commands exited 0; **215 offline tests passed, 0 skipped**. As in
+M0, pnpm warned it could not link `looper` before `packages/cli/dist/main.js`
+existed. The parent verified the executable and all eight package entries and
+declarations after building. In a separate empty environment `env -u
+LOOPER_LIVE pnpm test:e2e` exited 1: five synthetic guards passed and the live
+case refused with `LIVE_CONSENT_REQUIRED`. This is not live evidence. A separate
+provisional oracle rehearsal used three synthetic loopback requests only.
+
+SHA-256: `pnpm-lock.yaml`
+`12287664ffd53327ba74b20784596cb84f3c08a2d4f6b2d08ab18c5be7f50c76`;
+`packages/cli/dist/build-manifest.json`
+`3907f07d1622453b147a1272146d973067b5e72f15b7ba43c583c6db8b0714e9`.
+Temporary external logs in `/private/tmp/lm1.gnwFNX/`:
+`qualification.log` `9156e345f16624b137d08d6c2a4c1c9938db859ae3d05010b5b0765f79686dee`,
+`negative.log` `46a56ed3e0a85714773d755aa84a361bb6046a4cb340e9f81a495fc2344f4811`,
+`model-resolution.log` `b4c61c628c0e0ffa7cd549618b72dbfcc30f664199e20b2b5dbeae6322296615`.
+
+## Blocking review and outstanding regressions
+
+An independent read-only reviewer inspected candidate source, tests and the
+pinned Pi SDK for the change from `079bf1d` to `98dc09e`. The reviewer had
+read/search access, not a direct Git diff or test execution. The parent checked
+the relevant paths and ran the first reproduction in the detached clone. The
+other findings are inspection results, not claims of executed reproductions.
+
+| Severity | Open finding | Required regression before sign-off |
+|---|---|---|
+| Critical | `daemon/src/runner.ts`, `worker/src/pi-adapter.ts`: Pi can fall back to a built-in endpoint on catalog error. | Reject SDK errors and any mismatch with the authorized model, endpoint, API, limits or pricing before a request. |
+| High | `cli/src/loops.ts`: inline model, budget and other constraints can be silently discarded with `--contract`. | Reject mixed sources before confirmation or dispatch. |
+| High | `daemon/src/verify.ts`: checks share a mutable worktree and identity is compared only after a batch. | A sequence that modifies, tests and restores a file must not certify the original. |
+| High | `daemon/src/git/{snapshot,commit}.ts`: ignored files can make checks pass but be absent from the deliverable. | Verify the exact deliverable without extra ignored inputs. |
+| High | `daemon/src/verify.ts`, `runner.ts`: inherited pipes can outlive a check leader; fallback signaling lacks group proof and uncertain timeouts can retry. | Bound drain and settlement, require proven ownership, quarantine uncertainty. |
+| High | `worker/src/pi-adapter.ts`: SDK Bash starts a separate detached process group. | Supervise the actual Bash group through worker death or refuse Bash until contained. |
+| High | `daemon/src/controls.ts`, `storage/database.ts`: raw YAML comments and sensitive mutation keys can persist in receipts or event correlations. | Test SQLite, WAL and subscriptions for canaries while preserving exact replay and conflict handling. |
+| High | `daemon/src/verify.ts`: captured check output uses pattern redaction without the configured literal secrets. | Check both streams for opaque credentials before persistence, including truncation boundaries. |
+| Medium | `daemon/src/git/commit.ts`: worker-created commits can move HEAD beyond the base and be reported as unchanged. | Reject unauthorized HEAD movement or verify and report the entire base-to-result change. |
+
+**Parent reproduction (offline model resolution only):** with a synthetic key,
+`refreshOnCreate: false`, `allowModelNetwork: false` and network calls disabled,
+a valid `openai/gpt-4o` entry resolved to the configured `http://127.0.0.1:1/v1`.
+Adding a second model with invalid input modality passed daemon resource
+validation and worker pricing checks, but `runtime.getError()` became truthy and
+`runtime.getModel()` returned `https://api.openai.com/v1`. The adapter did not
+check that error before using the model. No prompt or provider request was
+sent. This demonstrates endpoint selection, not transmission of credentials.
 
 ## Provisional candidate identity
 
@@ -29,11 +97,9 @@ synthetic loopback HTTP servers only. Phase 8 did not touch the parent's dirty
     resource writer, candidate identity validation and sanitization)
   - `docs/quality/m1-evidence.md` (this file, outside the digest)
 
-These are provisional working-tree checks, not a qualified candidate result.
-The parent must commit Phase 8, choose an immutable candidate SHA, perform the
-testing-strategy clean detached clone / frozen install / build-from-scratch
-rerun, security review and an evidence-only addendum. No future commit SHA is
-guessed here; separate clean-candidate results are explicitly pending.
+These provisional checks predate the clean candidate results above. The parent
+included the Phase 7 lock in the Phase 8 commit; the full five-path digest was
+`sha256:7a2773c8a7e2b6782fbf22f694cc5e44a3093861528fc7b15855d2a9165b6668`.
 
 ## Measured environment
 
@@ -206,8 +272,9 @@ LOOPER_LIVE_PRICE_CACHE_WRITE_MICROS_PER_MILLION_TOKENS=3750000 \
 pnpm test:e2e
 ```
 
-Only run with explicit authorization and a disposable clean detached candidate
-clone after the offline gates and negative consent check. The live fixture
+Do not run on `98dc09e`. For a remediated candidate, require explicit
+authorization, a disposable clean detached clone, passing offline gates,
+the negative consent check and a fresh security review. The live fixture
 creates a disposable private Looper home with a short socket, explicit
 worker resources under `<home>/worker/.looper/worker`, an isolated temporary
 Git project with no remotes, committed `value.txt` (`broken\n`), dirty staged
@@ -354,10 +421,9 @@ provider values and are only recorded on an authorized run.
   availability, pricing/token usage, model formatting of reviewer JSON,
   timeout or cap exhaustion. No automatic retry/fallback or purchased service
   is implied.
-- **Clean candidate**: all results here are provisional working-tree checks on
-  a checkout containing the parent plan lock and uncommitted Phase 8 files.
-  They are not a qualified candidate SHA result; the parent must rerun from a
-  clean detached clone with frozen install/build and add evidence separately.
+- **Clean candidate**: the existing offline gates do not cover all the review
+  findings. Fixes require new tests, an independent review and a fresh clean
+  candidate run; these results do not qualify a later implementation.
 - **Recovery**: M1 startup marks interrupted work blocked and offers no M2
   restart reconciliation; pause/stop are cooperative except emergency lease
   revocation; uncertain effects/usage/outbox entries stay uncertain and are
@@ -388,9 +454,8 @@ provider values and are only recorded on an authorized run.
 
 ## M2 handoff
 
-M1 delivers a usable local-only loop with durable receipts, fenced worker
-processes, fresh bounded Pi sessions, independent review, local commit
-verification, CLI controls and an opt-in live gate. Before M2 work:
+M1 implementation phases are committed, but acceptance is blocked. Resolve
+the review findings and requalify before proceeding. For eventual M2 work:
 
 - Treat startup-blocked interrupted loops and uncertain outbox/usage/commit
   states as explicit M2 reconciliation inputs; define transition/evidence UI
@@ -410,18 +475,9 @@ verification, CLI controls and an opt-in live gate. Before M2 work:
   contract/profile allowlist in the next plan rather than broadening provider
   URLs; update top-level CLI help text when next touching the CLI.
 
-## Parent clean-candidate qualification checklist
+## Next gate
 
-1. Commit Phase 8 as one scoped commit (do not amend locked SHAs; preserve the
-   parent's `docs/plans/01_impl_first-loop.md` lock dirty state or handle in the
-   parent's scoped commit as planned).
-2. Select the immutable candidate SHA; create a clean detached independent
-   clone/checkout, frozen install, build from scratch, empty Git status.
-3. Rerun `pnpm build && pnpm typecheck && pnpm test && pnpm test:simulation &&
-   pnpm test:integration && pnpm test:chaos` and the isolated
-   `env -u LOOPER_LIVE pnpm test:e2e` refusal; record exact counts/timings/skips.
-4. Run final security review; only with explicit separate authorization and
-   approved account/provider/model/caps/pricing/digests run `LOOPER_LIVE=1
-   pnpm test:e2e` from the clean candidate checkout; otherwise leave A1.5
-   pending. Add an evidence-only addendum naming the tested candidate and do
-   not promote/self-host.
+Keep A1.5 pending. After remediation, repeat the clean-candidate sequence and
+negative refusal above, then obtain a new independent security review. Live
+acceptance still requires separate authorization for a specific candidate,
+test account, provider, model, prices and caps. No promotion or self-hosting.

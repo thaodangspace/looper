@@ -131,6 +131,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/first-loop.t
 
 ## Phase 8 — Live gate and handoff
 
+Locked at: 98dc09eea5f4bb0d878017ca3923d0a7c9ab9585 — 2026-12-31
+
 Objective: distinguish actual provider results from fixtures. Depends on: 7. Read [testing](../quality/testing-strategy.md).
 
 Files: `package.json`, `tests/e2e/first-loop.test.ts`, `tests/support/live.ts`, `docs/quality/m1-evidence.md`.
