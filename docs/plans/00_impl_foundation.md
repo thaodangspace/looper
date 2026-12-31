@@ -2,19 +2,21 @@
 title: Looper M0 foundation
 milestone: M0
 spec: 00_spec_foundation.md
-status: ready-for-implementation
+status: completed
 ---
 # M0 implementation plan
 
 ## Phase order
 
-1. Toolchain and package fences → 2. Protocol and configuration → 3. Durable receipts → 4. Local service → 5. Typed status client → 6. Fault harness and release gate. All sequential; no phase locked. [Specification](00_spec_foundation.md).
+1. Toolchain and package fences → 2. Protocol and configuration → 3. Durable receipts → 4. Local service → 5. Typed status client → 6. Fault harness and release gate. All six phases are locked below. [Specification](00_spec_foundation.md) · [Offline evidence and limitations](../quality/m0-evidence.md).
 
 ## Cross-cutting rules
 
 Use [AGENTS.md](../../AGENTS.md) and [package map](../architecture/overview.md). Work inside Looper from a committed docs baseline; one fresh child, independently verified commit and closed child per phase. Only listed sources/tests and their package barrels/manifests, necessary TypeScript project references and `pnpm-lock.yaml` for dependency changes. File lists use brace expansion; `P` below means `packages/`. Root tests are Vitest; `pnpm exec vitest run <file>` must run that file, not an empty suite. Preserve clean build and typecheck each phase. No service install, live APIs, Pi bootstrap or parent edits. Hand off exact names, tested commands, deviations and next dependencies. A phase is done only when its gate and stated negative controls pass.
 
 ## Phase 1 — Toolchain and ownership fences
+
+Locked at: d1216a3f142f4c7844d62e64c3ce44004e785c9b — 2026-12-31
 
 Objective: establish reproducible strict builds and executable tests. Depends on: committed documentation only. Read [testing](../quality/testing-strategy.md).
 
@@ -29,6 +31,8 @@ Verification: `pnpm install --frozen-lockfile && pnpm build && pnpm typecheck &&
 
 ## Phase 2 — Wire format and home resolution
 
+Locked at: dc27bbdefdd4f171df419c38c76af79437b27bb2 — 2026-12-31
+
 Objective: validate identity and data before effects. Depends on: 1. Read [protocol](../architecture/protocol.md) and [configuration](../architecture/configuration.md).
 
 Files: `P/protocol/src/{frames,messages,errors}.ts`, `P/daemon/src/config.ts`, `tests/unit/{protocol,config}.test.ts`.
@@ -41,6 +45,8 @@ Steps:
 Verification: `pnpm build && pnpm exec vitest run tests/unit/protocol.test.ts tests/unit/config.test.ts` — malformed data rejected, valid round trips stable. Deliver DTO and configuration contracts.
 
 ## Phase 3 — Transactions and replay
+
+Locked at: 557e6d68223b208f2c7187a150a464065b14bed3 — 2026-12-31
 
 Objective: provide single-writer primitives before networking. Depends on: 2. Read [persistence](../architecture/persistence.md).
 
@@ -55,6 +61,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/storage.test
 
 ## Phase 4 — Single-owner service
 
+Locked at: db2afc9f752a0396ee58c8514b180e0456bcb041 — 2026-12-31
+
 Objective: boot, recover and serve a bounded Unix socket. Depends on: 3. Read [service lifecycle](../architecture/service-lifecycle.md).
 
 Files: `P/daemon/src/{main,owner,server,health}.ts`, `tests/support/daemon.ts`, `tests/support/raw-client.ts`, `tests/integration/daemon.test.ts`.
@@ -68,6 +76,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/daemon.test.
 
 ## Phase 5 — Client and CLI
 
+Locked at: 629603f0d357b5055b932a53311fa16f4fa970e6 — 2026-12-31
+
 Objective: observe the running daemon from an independent terminal. Depends on: 4. Read [interaction](../architecture/interaction.md).
 
 Files: `P/client/src/{connection,client}.ts`, `P/cli/src/{main,daemon,output}.ts`, `scripts/manifest.mjs`, root `package.json`, `tests/integration/cli.test.ts`.
@@ -80,6 +90,8 @@ Steps:
 Verification: `pnpm build && pnpm exec vitest run tests/integration/cli.test.ts && pnpm test` — no database import in clients; status works independently and unavailable fails clearly. Deliver executable entry manifest.
 
 ## Phase 6 — Determinism and faults
+
+Locked at: c92f900144b947a9c643d7270923c70b59005b23 — 2026-12-31
 
 Objective: prove recovery interfaces for M1. Depends on: 5. Read [failure matrix](../quality/failure-scenarios.md).
 

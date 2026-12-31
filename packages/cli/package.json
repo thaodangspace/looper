@@ -1,0 +1,21 @@
+{
+  "name": "@looper/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "looper": "./dist/main.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "dependencies": {
+    "@looper/client": "workspace:*",
+    "@looper/protocol": "workspace:*",
+    "@looper/tui": "workspace:*",
+    "yaml": "2.9.1"
+  }
+}
