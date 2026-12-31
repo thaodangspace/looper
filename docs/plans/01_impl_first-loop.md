@@ -116,6 +116,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/verification
 
 ## Phase 7 — End-to-end controls
 
+Locked at: 7dbe11abb3d26511bc502c9dfef34cd1b0fe0fc9 — 2026-12-31
+
 Objective: join the loop and CLI. Depends on: 6. Read [interaction](../architecture/interaction.md).
 
 Files: `P/daemon/src/{main,server,runner,controls,preview,admission,storage/loops}.ts`, `P/client/src/client.ts`, `P/cli/src/{main,loops}.ts`, `tests/integration/first-loop.test.ts`, `tests/chaos/controls.test.ts`. Also apply the M0 compatibility baseline above. Export the existing private `resolveTarget` from `P/cli/src/daemon.ts` for shared installation checks rather than duplicating them. Extend `P/daemon/src/storage/leases.ts` for transactional revocation only: M0–M1 storage has a revoked state but its existing helper only releases.
