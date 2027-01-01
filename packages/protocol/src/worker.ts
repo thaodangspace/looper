@@ -4,6 +4,9 @@ import { MAX_FRAME_BYTES } from "./frames.js";
 import {
   identifierSchema, PROTOCOL_VERSION, protocolVersionSchema,
 } from "./messages.js";
+import {
+  workerExecutionBindingSchema, type WorkerExecutionBinding,
+} from "./worker-binding.js";
 
 export const WORKER_PROTOCOL_VERSION = 1 as const;
 export const MAX_WORKER_MESSAGE_BYTES = MAX_FRAME_BYTES;
@@ -119,7 +122,11 @@ export const workerAssignmentSchema = z.strictObject({
   model: workerModelSchema,
   limits: workerLimitsSchema,
   context: workerContextSchema,
-});
+  binding: workerExecutionBindingSchema.optional(),
+}).refine((value) => value.binding === undefined || (
+  value.binding.model.provider === value.model.provider &&
+  value.binding.model.id === value.model.model
+), { message: "Worker assignment model does not match its binding" });
 export type WorkerAssignment = z.infer<typeof workerAssignmentSchema>;
 
 export const MAX_WORKER_ASSIGNMENT_BYTES = 64 * 1024;

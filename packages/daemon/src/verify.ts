@@ -37,7 +37,9 @@ import {
 } from "./workers.js";
 import {
   validateWorkerAssignment,
+  validateWorkerExecutionBinding,
   type WorkerAssignment,
+  type WorkerExecutionBinding,
   type WorkerUsageMessage,
 } from "@looper/protocol";
 import type { ReserveAttemptResult } from "./admission.js";
@@ -101,6 +103,8 @@ export interface ReviewerConfig {
   readonly timeouts?: ReviewerTimeouts;
   /** Optional smaller remaining-budget slice; capped by all applicable limits at reserve. */
   readonly budget?: ReviewerBudgetRequest;
+  /** Non-secret confirmed execution binding for production reviewer forks. */
+  readonly binding?: WorkerExecutionBinding;
 }
 
 export interface VerifyCandidateInput {
@@ -209,6 +213,11 @@ export type VerifyCandidateResult = VerificationSuccess | VerificationFailure;
 export async function runForkedReviewer(
   request: ReviewerExecutorRequest,
 ): Promise<WorkerSettlement> {
+  if (request.assignment.binding === undefined) {
+    throw new ReviewerDispatchError(false, {
+      cause: new Error("Reviewer authorization binding is unavailable"),
+    });
+  }
   let handle: ForkedWorker;
   try {
     handle = forkWorker({
@@ -448,6 +457,7 @@ function validateReviewerConfig(value: unknown): ReviewerConfig {
   const record = assertObject(value, "reviewer config", [
     "workerId", "assignmentId", "attemptId", "leaseId", "reservationId",
     "contextWindowTokens", "overhead", "pricing", "environment", "timeouts", "budget",
+    "binding",
   ]);
   for (const key of ["workerId", "assignmentId", "attemptId", "leaseId", "reservationId"]) {
     if (!Object.hasOwn(record, key)) throw new TypeError(`Missing reviewer ${key}`);
@@ -460,6 +470,14 @@ function validateReviewerConfig(value: unknown): ReviewerConfig {
   if (contextWindowTokens > 10_000_000) throw new TypeError("Invalid reviewer context window");
   const timeouts = validateTimeouts(record.timeouts);
   const budget = validateBudgetRequest(record.budget);
+  let binding: WorkerExecutionBinding | undefined;
+  if (record.binding !== undefined) {
+    try {
+      binding = validateWorkerExecutionBinding(record.binding);
+    } catch {
+      throw new TypeError("Invalid reviewer binding");
+    }
+  }
   return {
     workerId: record.workerId as string,
     assignmentId: record.assignmentId as string,
@@ -472,6 +490,7 @@ function validateReviewerConfig(value: unknown): ReviewerConfig {
     environment: validateWorkerEnvironment(record.environment),
     ...(timeouts === undefined ? {} : { timeouts }),
     ...(budget === undefined ? {} : { budget }),
+    ...(binding === undefined ? {} : { binding }),
   };
 }
 
@@ -679,6 +698,7 @@ function verificationRequestDigest(
       environment: { ...reviewer.environment },
       ...(reviewer.budget === undefined ? {} : { budget: { ...reviewer.budget } }),
       ...(reviewer.timeouts === undefined ? {} : { timeouts: { ...reviewer.timeouts } }),
+      ...(reviewer.binding === undefined ? {} : { binding: reviewer.binding }),
     },
     contract: {
       revision: contract.revision,
@@ -1262,6 +1282,7 @@ function buildReviewerAssignment(args: {
     reservationId: args.reviewer.reservationId,
     epoch: args.epoch,
     cwd: args.workspace.worktreePath,
+    ...(args.reviewer.binding === undefined ? {} : { binding: args.reviewer.binding }),
   });
   if (!built.ok) return { ok: false, reason: built.reason };
   if (built.assembly.omitted.length > 0) {

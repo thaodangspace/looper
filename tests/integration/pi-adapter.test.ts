@@ -1,18 +1,20 @@
 import { createHash } from "node:crypto";
 import {
-  chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
-  rmSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  realpathSync, rmSync, writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AddressInfo } from "node:net";
+import { Socket, type AddressInfo } from "node:net";
 import {
-  createPiAdapter, loadWorkerResources,
-  type LoadedWorkerResources, type WorkerResourceConfig, type WorkerThinkingLevel, type WorkerToolName,
+  createPiAdapter, loadWorkerResources, workerExecutionBindingFor,
+  type LoadedWorkerResources, type WorkerReadOnlyToolName, type WorkerResourceConfig,
+  type WorkerThinkingLevel, type WorkerToolName,
 } from "@looper/worker";
 import {
-  validateWorkerAssignment, type WorkerAssignment, type WorkerHandoffInput,
+  validateWorkerAssignment,
+  type WorkerAssignment, type WorkerExecutionBinding, type WorkerHandoffInput,
   type WorkerObservation, type WorkerUsageReport,
 } from "@looper/protocol";
 import { forkWorker, type ForkedWorker } from "@looper/daemon";
@@ -178,7 +180,10 @@ async function createOpenAiServer(handler: RouteHandler): Promise<OpenAiFixtureS
 }
 
 interface ResourceOverrides {
-  readonly tools?: Partial<Record<"worker" | "reviewer", readonly WorkerToolName[]>>;
+  readonly tools?: {
+    readonly worker?: readonly WorkerToolName[];
+    readonly reviewer?: readonly WorkerReadOnlyToolName[];
+  };
   readonly limits?: Partial<WorkerResourceConfig["limits"]>;
   readonly retry?: Partial<WorkerResourceConfig["retry"]>;
   readonly compaction?: Partial<WorkerResourceConfig["compaction"]>;
@@ -193,6 +198,7 @@ interface FixtureOptions {
   readonly modelContextWindow?: number;
   readonly modelMaxTokens?: number;
   readonly modelId?: string;
+  readonly providerId?: string;
   readonly auth?: Record<string, unknown>;
 }
 
@@ -203,7 +209,9 @@ interface AdapterFixture {
   readonly resourceDir: string;
   readonly server: OpenAiFixtureServer;
   readonly resources: LoadedWorkerResources;
+  readonly providerId: string;
   readonly modelId: string;
+  readonly binding: WorkerExecutionBinding;
   readonly requests: readonly CapturedRequest[];
   dispose(): Promise<void>;
 }
@@ -261,6 +269,7 @@ async function createFixture(options: FixtureOptions): Promise<AdapterFixture> {
   mkdirSync(resourceDir, { recursive: true, mode: 0o700 });
   const server = await createOpenAiServer(options.handler);
   const port = (server.server.address() as AddressInfo).port;
+  const providerId = options.providerId ?? "fixture";
   const modelId = options.modelId ?? "fixture-model";
   const config = mergeResourceConfig(options.resources);
   const resourcesPath = join(resourceDir, "resources.json");
@@ -268,7 +277,7 @@ async function createFixture(options: FixtureOptions): Promise<AdapterFixture> {
   const modelsPath = join(resourceDir, "models.json");
   writeFileSync(resourcesPath, JSON.stringify(config, null, 2), { mode: 0o600 });
   writeFileSync(authPath, JSON.stringify(options.auth ?? {
-    fixture: { type: "api_key", key: AUTH_SECRET },
+    [providerId]: { type: "api_key", key: AUTH_SECRET },
   }), { mode: 0o600 });
   const modelEntry: Record<string, unknown> = {
     id: modelId,
@@ -281,15 +290,16 @@ async function createFixture(options: FixtureOptions): Promise<AdapterFixture> {
   if (options.modelCost !== null) {
     modelEntry.cost = options.modelCost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
   }
-  writeFileSync(modelsPath, JSON.stringify({
+  const models = {
     providers: {
-      fixture: {
+      [providerId]: {
         baseUrl: `http://127.0.0.1:${port}/v1`,
         api: "openai-completions",
         models: [modelEntry],
       },
     },
-  }, null, 2), { mode: 0o600 });
+  };
+  writeFileSync(modelsPath, JSON.stringify(models, null, 2), { mode: 0o600 });
   const resources = loadWorkerResources({
     HOME: home,
     PATH: "/usr/bin:/bin",
@@ -298,6 +308,8 @@ async function createFixture(options: FixtureOptions): Promise<AdapterFixture> {
     LC_ALL: "C",
     LOOPER_WORKER_ID: "worker-1",
   });
+  const binding = workerExecutionBindingFor(resources, providerId, modelId);
+  if (binding === undefined) throw new Error("Fixture binding is unavailable");
   let disposed = false;
   const fixture: AdapterFixture = {
     root,
@@ -306,7 +318,9 @@ async function createFixture(options: FixtureOptions): Promise<AdapterFixture> {
     resourceDir,
     server,
     resources,
+    providerId,
     modelId,
+    binding,
     requests: server.requests,
     async dispose(): Promise<void> {
       if (disposed) return;
@@ -323,6 +337,15 @@ function makeAssignment(
   fixture: AdapterFixture,
   overrides: Partial<WorkerAssignment> = {},
 ): WorkerAssignment {
+  const model = overrides.model ?? { provider: fixture.providerId, model: fixture.modelId };
+  const derived = workerExecutionBindingFor(fixture.resources, model.provider, model.model) ?? {
+    ...fixture.binding,
+    model: {
+      ...fixture.binding.model,
+      provider: model.provider,
+      id: model.model,
+    },
+  };
   return validateWorkerAssignment({
     assignmentId: "assignment-1",
     loopId: "loop-1",
@@ -334,7 +357,8 @@ function makeAssignment(
     epoch: 1,
     role: "worker",
     cwd: fixture.worktree,
-    model: { provider: "fixture", model: fixture.modelId },
+    model,
+    binding: derived,
     limits: {
       maxIterations: 10,
       maxToolCalls: 20,
@@ -1018,19 +1042,298 @@ ${"A".repeat(4000)}
     expect(noCredentialError.message).toMatch(/Provider credentials are unavailable/);
     expect(noCredentialFixture.requests).toHaveLength(0);
 
-    const unpricedFixture = await createFixture({
-      modelCost: null,
-      handler: () => ({ kind: "text", text: "unreachable" }),
+    const modelsPath = join(fixture.resourceDir, "models.json");
+    const validModels = readFileSync(modelsPath, "utf8");
+    const unpriced = JSON.parse(validModels) as {
+      providers: { fixture: { models: Array<Record<string, unknown>> } };
+    };
+    delete unpriced.providers.fixture.models[0]!.cost;
+    writeFileSync(modelsPath, JSON.stringify(unpriced), { mode: 0o600 });
+    expect(() => loadWorkerResources({
+      HOME: fixture.home,
+      LOOPER_WORKER_ID: "worker-1",
+    })).toThrow(/Model pricing is unavailable/);
+    writeFileSync(modelsPath, validModels, { mode: 0o600 });
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  test("rejects invalid or missing catalogs and blocks built-in endpoint fallback", async () => {
+    const fixture = await createFixture({
+      providerId: "openai",
+      modelId: "gpt-4o",
+      handler: () => ({
+        kind: "text",
+        text: "loopback bound response",
+        usage: { prompt: 10, completion: 2 },
+      }),
     });
-    const unpricedAssignment = makeAssignment(unpricedFixture);
-    const unpricedIO = createIO(unpricedAssignment);
-    const unpricedAdapter = createPiAdapter({ resources: unpricedFixture.resources });
-    const unpricedError = await expectRejects(unpricedAdapter.run(unpricedAssignment, unpricedIO.io));
-    expect(unpricedError.message).toMatch(/Model pricing is unavailable/);
-    expect(unpricedFixture.requests).toHaveLength(0);
-    expect(unpricedIO.usage).toHaveLength(1);
-    expect(unpricedIO.observations.some((item) =>
-      item.type === "error" && item.summary.includes("pricing"))).toBe(true);
+    const modelsPath = join(fixture.resourceDir, "models.json");
+    const validModels = JSON.parse(readFileSync(modelsPath, "utf8")) as {
+      providers: Record<string, { models: Array<Record<string, unknown>> }>;
+    };
+    const env = { HOME: fixture.home, LOOPER_WORKER_ID: "worker-1" };
+    for (const modality of [["audio"], ["image"], ["text", "image"]]) {
+      const badSibling = structuredClone(validModels);
+      badSibling.providers.openai!.models.push({
+        id: "bad-sibling",
+        name: "Bad Sibling",
+        reasoning: false,
+        input: modality,
+        contextWindow: 8_000,
+        maxTokens: 128,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      });
+      writeFileSync(modelsPath, JSON.stringify(badSibling), { mode: 0o600 });
+      expect(() => loadWorkerResources(env), modality.join("+")).toThrow(
+        /input modality|invalid worker model/i,
+      );
+    }
+    const badSibling = structuredClone(validModels);
+    badSibling.providers.openai!.models.push({
+      id: "sdk-invalid-sibling",
+      name: "SDK Invalid Sibling",
+      reasoning: false,
+      input: ["audio"],
+      contextWindow: 8_000,
+      maxTokens: 128,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+    rmSync(modelsPath, { force: true });
+    expect(() => loadWorkerResources(env)).toThrow(/models|unavailable/i);
+
+    // The bad sibling makes the SDK reject the whole catalog; the loaded
+    // binding and immutable snapshot must stop the built-in provider fallback
+    // before any request. Physically guard transport even if this regresses.
+    writeFileSync(modelsPath, JSON.stringify(badSibling), { mode: 0o600 });
+    const assignment = makeAssignment(fixture);
+    const captured = createIO(assignment);
+    const adapter = createPiAdapter({ resources: fixture.resources });
+    const originalFetch = globalThis.fetch;
+    const originalConnect = Socket.prototype.connect;
+    let fetchCalls = 0;
+    let socketCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      throw new Error("network disabled in fixture");
+    }) as typeof fetch;
+    (Socket.prototype as unknown as {
+      connect: (...args: unknown[]) => unknown;
+    }).connect = () => {
+      socketCalls += 1;
+      throw new Error("network disabled in fixture");
+    };
+    let error: Error;
+    try {
+      error = await expectRejects(adapter.run(assignment, captured.io));
+    } finally {
+      globalThis.fetch = originalFetch;
+      Socket.prototype.connect = originalConnect;
+    }
+    expect(fetchCalls).toBe(0);
+    expect(socketCalls).toBe(0);
+    expect(error.message).toMatch(/runtime is unavailable|authorization binding/i);
+    expect(error.message).not.toMatch(/Invalid models|models\.json|api\.openai\.com|OpenAI/i);
+    expect(captured.observations.some((item) =>
+      item.type === "error" &&
+      /Invalid models|models\.json|api\.openai\.com|OpenAI/i.test(item.summary))).toBe(false);
+    expect(fixture.requests).toHaveLength(0);
+
+    writeFileSync(modelsPath, JSON.stringify(validModels), { mode: 0o600 });
+    const reloaded = loadWorkerResources(env);
+    const binding = workerExecutionBindingFor(reloaded, "openai", "gpt-4o");
+    expect(binding).toBeDefined();
+    const workerAssignment = makeAssignment(fixture, { role: "worker", binding: binding! });
+    const workerIO = createIO(workerAssignment);
+    await createPiAdapter({ resources: reloaded }).run(workerAssignment, workerIO.io);
+    const reviewerAssignment = makeAssignment(fixture, {
+      role: "reviewer",
+      assignmentId: "assignment-reviewer",
+      attemptId: "attempt-reviewer",
+      binding: binding!,
+    });
+    const reviewerIO = createIO(reviewerAssignment);
+    await createPiAdapter({ resources: reloaded }).run(reviewerAssignment, reviewerIO.io);
+    expect(fixture.requests).toHaveLength(2);
+    for (const request of fixture.requests) {
+      expect(request.url).toBe("/v1/chat/completions");
+      expect(request.headers.authorization).toBe(`Bearer ${AUTH_SECRET}`);
+    }
+    expect(workerIO.handoffs[0]?.summary).toContain("loopback bound response");
+    expect(reviewerIO.handoffs[0]?.summary).toContain("loopback bound response");
+    expect(workerIO.usage[0]).toMatchObject({ certainty: "exact", final: true });
+    expect(reviewerIO.usage[0]).toMatchObject({ certainty: "exact", final: true });
+  });
+
+  test("rejects mismatched bindings and changed resource files before requests", async () => {
+    const fixture = await createFixture({
+      handler: () => ({ kind: "text", text: "must not be requested" }),
+    });
+    const env = { HOME: fixture.home, LOOPER_WORKER_ID: "worker-1" };
+    const resourcesPath = join(fixture.resourceDir, "resources.json");
+    const modelsPath = join(fixture.resourceDir, "models.json");
+    const originalResources = readFileSync(resourcesPath, "utf8");
+    const originalModels = readFileSync(modelsPath, "utf8");
+    const commandMarker = join(fixture.root, "command-ran");
+
+    const changedResources = JSON.parse(originalResources) as {
+      limits: { marginTokens: number };
+    };
+    changedResources.limits.marginTokens = 17;
+    writeFileSync(resourcesPath, JSON.stringify(changedResources), { mode: 0o600 });
+    const driftedResources = loadWorkerResources(env);
+    const profileAssignment = makeAssignment(fixture);
+    const profileIO = createIO(profileAssignment);
+    const profileError = await expectRejects(
+      createPiAdapter({ resources: driftedResources }).run(profileAssignment, profileIO.io),
+    );
+    expect(profileError.message).toMatch(/authorization binding does not match loaded resources/);
+    expect(fixture.requests).toHaveLength(0);
+    writeFileSync(resourcesPath, originalResources, { mode: 0o600 });
+
+    const port = (fixture.server.server.address() as AddressInfo).port;
+    type MutableCatalog = {
+      providers: Record<string, {
+        baseUrl?: string;
+        api?: string;
+        apiKey?: string;
+        headers?: Record<string, string>;
+        models?: Array<Record<string, unknown>>;
+      }>;
+    };
+    const baseCatalog = JSON.parse(originalModels) as MutableCatalog;
+    const modelEntry = baseCatalog.providers.fixture!.models![0]!;
+    const mutations: ReadonlyArray<{
+      readonly name: string;
+      readonly mutate: (catalog: MutableCatalog) => void;
+    }> = [
+      {
+        name: "provider headers",
+        mutate: (catalog) => {
+          catalog.providers.fixture!.headers = { "X-Fixture": "drifted" };
+        },
+      },
+      {
+        name: "model headers",
+        mutate: (catalog) => {
+          catalog.providers.fixture!.models![0]!.headers = { "X-Fixture": "drifted" };
+        },
+      },
+      {
+        name: "configured auth command",
+        mutate: (catalog) => {
+          catalog.providers.fixture!.apiKey = `!touch ${commandMarker}`;
+        },
+      },
+      {
+        name: "changed pricing",
+        mutate: (catalog) => {
+          const cost = catalog.providers.fixture!.models![0]!.cost as Record<string, number>;
+          cost.input = 9;
+        },
+      },
+      {
+        name: "changed endpoint",
+        mutate: (catalog) => {
+          catalog.providers.fixture!.baseUrl = `http://127.0.0.1:${port}/v2`;
+        },
+      },
+      {
+        name: "URL template",
+        mutate: (catalog) => {
+          catalog.providers.fixture!.baseUrl = `https://example.invalid/{location}/v1`;
+        },
+      },
+      {
+        name: "unsupported sibling API",
+        mutate: (catalog) => {
+          catalog.providers.other = {
+            baseUrl: `http://127.0.0.1:${port}/v1`,
+            api: "google-vertex",
+            models: [{ ...modelEntry, id: "other-model" }],
+          };
+        },
+      },
+    ];
+    for (const mutation of mutations) {
+      const changed = structuredClone(baseCatalog);
+      mutation.mutate(changed);
+      writeFileSync(modelsPath, JSON.stringify(changed), { mode: 0o600 });
+      const assignment = makeAssignment(fixture);
+      const io = createIO(assignment);
+      const error = await expectRejects(
+        createPiAdapter({ resources: fixture.resources }).run(assignment, io.io),
+      );
+      expect(error.message, mutation.name)
+        .toMatch(/Worker model runtime is unavailable|authorization binding/i);
+      expect(error.message, mutation.name).not.toContain("drifted");
+      expect(error.message, mutation.name).not.toContain(commandMarker);
+      expect(fixture.requests, mutation.name).toHaveLength(0);
+      expect(existsSync(commandMarker), mutation.name).toBe(false);
+      writeFileSync(modelsPath, originalModels, { mode: 0o600 });
+    }
+
+    const unboundCandidate = { ...makeAssignment(fixture) } as Record<string, unknown>;
+    delete unboundCandidate.binding;
+    const unbound = validateWorkerAssignment(unboundCandidate);
+    const unboundIO = createIO(unbound);
+    const unboundError = await expectRejects(
+      createPiAdapter({ resources: fixture.resources }).run(unbound, unboundIO.io),
+    );
+    expect(unboundError.message).toMatch(/authorization binding is unavailable/);
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  test("rejects SDK runtime configuration errors and effective model mismatch", async () => {
+    const fixture = await createFixture({
+      handler: () => ({ kind: "text", text: "must not be requested" }),
+    });
+    const sdkPath = new URL(
+      "../../packages/worker/node_modules/@earendil-works/pi-coding-agent/dist/core/model-runtime.js",
+      import.meta.url,
+    ).href;
+    const sdk = await import(sdkPath) as {
+      readonly ModelRuntime: {
+        prototype: {
+          getError: () => string | undefined;
+          getModel: (...args: unknown[]) => unknown;
+        };
+      };
+    };
+    const prototype = sdk.ModelRuntime.prototype;
+    const originalGetError = prototype.getError;
+    const originalGetModel = prototype.getModel;
+    try {
+      prototype.getError = () => "raw SDK configuration /secret/path";
+      const assignment = makeAssignment(fixture);
+      const io = createIO(assignment);
+      const error = await expectRejects(
+        createPiAdapter({ resources: fixture.resources }).run(assignment, io.io),
+      );
+      expect(error.message).toMatch(/Worker model runtime is unavailable/);
+      expect(error.message).not.toContain("/secret/path");
+      expect(JSON.stringify(io.observations)).not.toContain("/secret/path");
+      expect(fixture.requests).toHaveLength(0);
+    } finally {
+      prototype.getError = originalGetError;
+    }
+    try {
+      const patched = function (this: unknown, ...args: unknown[]): unknown {
+        const model = originalGetModel.apply(this, args) as Record<string, unknown> | undefined;
+        return model === undefined
+          ? undefined
+          : { ...model, baseUrl: "http://127.0.0.1:1/other" };
+      };
+      prototype.getModel = patched as typeof prototype.getModel;
+      const assignment = makeAssignment(fixture);
+      const io = createIO(assignment);
+      const error = await expectRejects(
+        createPiAdapter({ resources: fixture.resources }).run(assignment, io.io),
+      );
+      expect(error.message).toMatch(/Effective model does not match the authorization binding/);
+      expect(fixture.requests).toHaveLength(0);
+    } finally {
+      prototype.getModel = originalGetModel;
+    }
   });
 
   test("scrubs configured literal credentials from observations, handoff, tool results, and errors", async () => {
@@ -1256,8 +1559,32 @@ ${"A".repeat(4000)}
       writeFileSync(join(resourceDir, "auth.json"), JSON.stringify({
         fixture: { type: "api_key", key: AUTH_SECRET },
       }), { mode: 0o600 });
+      const validModel = {
+        providers: {
+          fixture: {
+            baseUrl: "http://127.0.0.1:9/v1",
+            api: "openai-completions",
+            models: [{
+              id: "fixture-model",
+              name: "Fixture Model",
+              reasoning: false,
+              input: ["text"],
+              contextWindow: 8000,
+              maxTokens: 512,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            }],
+          },
+        },
+      };
+      const writeModels = (value: unknown): void => {
+        writeFileSync(join(resourceDir, "models.json"), JSON.stringify(value), { mode: 0o600 });
+      };
+      expect(() => loadWorkerResources({ HOME: home, LOOPER_WORKER_ID: "worker-1" }))
+        .toThrow(/models|unavailable/i);
+      writeModels(validModel);
       const loaded = loadWorkerResources({ HOME: home, LOOPER_WORKER_ID: "worker-1" });
-      expect(loaded.modelsPath).toBeNull();
+      expect(loaded.modelsPath).toBe(join(resourceDir, "models.json"));
+      expect(loaded.models.get("fixture/fixture-model")).toBeDefined();
       expect(loaded.auth.get("fixture")).toBe(AUTH_SECRET);
       writeFileSync(join(resourceDir, "resources.json"), JSON.stringify({
         ...validConfig,
@@ -1288,9 +1615,6 @@ ${"A".repeat(4000)}
             }],
           },
         },
-      };
-      const writeModels = (value: unknown): void => {
-        writeFileSync(join(resourceDir, "models.json"), JSON.stringify(value), { mode: 0o600 });
       };
       writeModels({
         providers: {

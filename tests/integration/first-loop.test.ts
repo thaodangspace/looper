@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
-  statSync, writeFileSync,
+  rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -330,6 +330,53 @@ function makeWorkerResources(
   }
 }
 
+function configureOpenAiFixture(
+  home: DaemonHome,
+  port: number,
+): {
+  readonly resourceDir: string;
+  readonly authPath: string;
+  readonly modelsPath: string;
+  writeModels(value: unknown): void;
+  validModels(): {
+    providers: Record<string, {
+      baseUrl: string;
+      api: string;
+      models: Array<Record<string, unknown>>;
+    }>;
+  };
+} {
+  const resourceDir = join(home.home, "worker", ".looper", "worker");
+  const authPath = join(resourceDir, "auth.json");
+  const modelsPath = join(resourceDir, "models.json");
+  writeFileSync(authPath, JSON.stringify({
+    openai: { type: "api_key", key: "sk-fixture-openai-123456" },
+  }), { mode: 0o600 });
+  chmodSync(authPath, 0o600);
+  const writeModels = (value: unknown): void => {
+    writeFileSync(modelsPath, JSON.stringify(value, null, 2), { mode: 0o600 });
+    chmodSync(modelsPath, 0o600);
+  };
+  const validModels = () => ({
+    providers: {
+      openai: {
+        baseUrl: `http://127.0.0.1:${port}/v1`,
+        api: "openai-completions",
+        models: [{
+          id: "gpt-4o",
+          name: "GPT-4o",
+          reasoning: false,
+          input: ["text"],
+          contextWindow: 16000,
+          maxTokens: 256,
+          cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+        }],
+      },
+    },
+  });
+  return { resourceDir, authPath, modelsPath, writeModels, validModels };
+}
+
 interface HandlerHooks {
   readonly beforeWorkerRequest?: (
     attempt: number,
@@ -417,6 +464,7 @@ function defaultHandler(
 function makeContract(project: {
   readonly projectRoot: string;
   readonly valueCheckScript: string;
+  readonly model?: { readonly provider: string; readonly model: string };
 }): string {
   const argv = JSON.stringify([
     process.execPath,
@@ -438,8 +486,8 @@ policy:
   mode: goal
   delivery: local
 model:
-  provider: fixture
-  model: fixture-model
+  provider: ${project.model?.provider ?? "fixture"}
+  model: ${project.model?.model ?? "fixture-model"}
 limits:
   max_attempts: 4
   max_iterations: 8
@@ -1644,6 +1692,148 @@ describe("first loop end to end", () => {
     expect((endpointDrift as ClientError).message).toContain("STALE_CONFIRMATION");
     expect((await client.listLoops()).loops).toEqual([]);
     expect(fixture.server.requests).toHaveLength(0);
+  }, 45_000);
+
+  test("A1.1: rejects invalid catalogs and binds built-in model ids to explicit loopback endpoints", async () => {
+    const fixture = await makeFixture({ handler: defaultHandler(["A1"]) });
+    const openAi = configureOpenAiFixture(fixture.home, fixture.server.port);
+    const validModels = openAi.validModels();
+    const badModels = structuredClone(validModels);
+    badModels.providers.openai!.models.push({
+      id: "bad-sibling",
+      name: "Bad Sibling",
+      reasoning: false,
+      input: ["audio"],
+      contextWindow: 8000,
+      maxTokens: 128,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    });
+    openAi.writeModels(badModels);
+    writeFileSync(fixture.contractPath, makeContract({
+      projectRoot: fixture.repo.projectRoot,
+      valueCheckScript: "process.exit(require('fs').readFileSync('value.txt','utf8').trim()==='fixed'?0:1)",
+      model: { provider: "openai", model: "gpt-4o" },
+    }));
+    spawnBuiltDaemon(fixture.home);
+    await waitForDaemon(fixture.home);
+    const client = await connectClient(fixture.home);
+    const source = {
+      kind: "yaml" as const,
+      content: readFileSync(fixture.contractPath, "utf8"),
+    };
+    const invalid = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    }).then(() => undefined, (error: unknown) => error);
+    expect(invalid).toBeInstanceOf(ClientError);
+    expect((invalid as ClientError).message).toContain("INVALID_MODEL");
+    expect((await client.listLoops()).loops).toEqual([]);
+    expect(fixture.server.requests).toHaveLength(0);
+
+    const unknownProvider = structuredClone(validModels);
+    unknownProvider.providers.other = {
+      baseUrl: `http://127.0.0.1:${fixture.server.port}/v1`,
+      api: "google-vertex",
+      models: [{ ...unknownProvider.providers.openai!.models[0]!, id: "other-model" }],
+    };
+    openAi.writeModels(unknownProvider);
+    const unknown = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    }).then(() => undefined, (error: unknown) => error);
+    expect(unknown).toBeInstanceOf(ClientError);
+    expect((unknown as ClientError).message).toContain("INVALID_MODEL");
+    expect(fixture.server.requests).toHaveLength(0);
+
+    const templated = structuredClone(validModels);
+    templated.providers.openai!.baseUrl = "https://example.invalid/{location}/v1";
+    openAi.writeModels(templated);
+    const template = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    }).then(() => undefined, (error: unknown) => error);
+    expect(template).toBeInstanceOf(ClientError);
+    expect((template as ClientError).message).toContain("INVALID_MODEL");
+    expect(fixture.server.requests).toHaveLength(0);
+
+    rmSync(openAi.modelsPath, { force: true });
+    const missing = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    }).then(() => undefined, (error: unknown) => error);
+    expect(missing).toBeInstanceOf(ClientError);
+    expect((missing as ClientError).message).toContain("INVALID_MODEL");
+    expect(fixture.server.requests).toHaveLength(0);
+
+    openAi.writeModels(validModels);
+    const preview = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    });
+    expect(preview.configDigest).toMatch(/^[0-9a-f]{64}$/);
+    const started = await client.startLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+      confirmedDigest: preview.contentDigest,
+      configDigest: preview.configDigest!,
+      confirm: true,
+    });
+    const inspected = await waitForLoop(
+      client,
+      started.loopId,
+      (value) => value.observed === "completed" || value.observed === "blocked" ||
+        value.observed === "stopped",
+      25_000,
+    );
+    expect(inspected.observed, JSON.stringify(inspected)).toBe("completed");
+    expect(fixture.server.requests.length).toBeGreaterThanOrEqual(2);
+    expect(fixture.server.requests.some(isReviewerRequest)).toBe(true);
+  }, 45_000);
+
+  test("A1.1: model catalog drift after daemon preflight blocks reviewer dispatch", async () => {
+    let drifted = false;
+    let modelsPath = "";
+    const fixture = await makeFixture({
+      handler: defaultHandler(["A1"], {
+        beforeWorkerRequest: (_attempt, _request, hasTool) => {
+          if (!drifted && hasTool) {
+            drifted = true;
+            const value = JSON.parse(readFileSync(modelsPath, "utf8")) as {
+              providers: { openai: { models: Array<Record<string, unknown>> } };
+            };
+            const cost = value.providers.openai.models[0]!.cost as Record<string, number>;
+            cost.input = 9;
+            writeFileSync(modelsPath, JSON.stringify(value, null, 2), { mode: 0o600 });
+            chmodSync(modelsPath, 0o600);
+          }
+        },
+      }),
+    });
+    const openAi = configureOpenAiFixture(fixture.home, fixture.server.port);
+    modelsPath = openAi.modelsPath;
+    openAi.writeModels(openAi.validModels());
+    writeFileSync(fixture.contractPath, makeContract({
+      projectRoot: fixture.repo.projectRoot,
+      valueCheckScript: "process.exit(require('fs').readFileSync('value.txt','utf8').trim()==='fixed'?0:1)",
+      model: { provider: "openai", model: "gpt-4o" },
+    }));
+    spawnBuiltDaemon(fixture.home);
+    await waitForDaemon(fixture.home);
+    const client = await connectClient(fixture.home);
+    const started = await startLoopForTestClient(client, fixture);
+    const blocked = await waitForLoop(
+      client,
+      started.loopId,
+      (value) => value.observed === "blocked" || value.observed === "completed" ||
+        value.observed === "stopped",
+      25_000,
+    );
+    expect(blocked.observed, JSON.stringify(blocked)).toBe("blocked");
+    expect(blocked.blockedReason).toContain("STALE_CONFIRMATION");
+    expect(blocked.commit).toBeNull();
+    expect(fixture.server.requests.filter((request) => !isReviewerRequest(request)).length)
+      .toBeGreaterThanOrEqual(2);
+    expect(fixture.server.requests.filter(isReviewerRequest)).toHaveLength(0);
   }, 45_000);
 });
 

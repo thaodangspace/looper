@@ -10,8 +10,13 @@ import {
   type GoalEvidence,
 } from "@looper/core";
 import {
+  createWorkerExecutionBinding,
   validateWorkerAssignment,
+  workerBindingModelSchema,
+  workerBindingResourcesSchema,
+  workerExecutionBindingsEqual,
   type WorkerAssignment,
+  type WorkerExecutionBinding,
 } from "@looper/protocol";
 import {
   buildWorkerAssignment,
@@ -84,7 +89,9 @@ export const MAX_WORKER_RESOURCE_FILE_BYTES = 256 * 1024;
 const PROVIDER_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const CONTROL = /[\x00-\x1f\x7f]/;
 const WORKER_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
+const WORKER_READ_ONLY_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+type LoopWorkerThinkingLevel = (typeof THINKING_LEVELS)[number];
 const RETRYABLE_VERIFICATION_REASONS = new Set<string>([
   "CHECK_FAILED", "CHECK_TIMEOUT", "CHECK_MISSING", "CHECK_SKIPPED",
   "UNMET_ACCEPTANCE", "REVIEW_REJECTED", "INVALID_REVIEW",
@@ -104,13 +111,14 @@ const CONTROL_EFFECT_KINDS = new Set<string>([
 ]);
 
 export type LoopWorkerToolName = (typeof WORKER_TOOL_NAMES)[number];
+export type LoopWorkerReadOnlyToolName = (typeof WORKER_READ_ONLY_TOOL_NAMES)[number];
 
 export interface LoopWorkerResources {
   readonly resourceDir: string;
   readonly workerHome: string;
   readonly tools: {
     readonly worker: readonly LoopWorkerToolName[];
-    readonly reviewer: readonly LoopWorkerToolName[];
+    readonly reviewer: readonly LoopWorkerReadOnlyToolName[];
   };
   readonly limits: {
     readonly maxOutputTokens: number;
@@ -204,6 +212,7 @@ export interface LoopConfigBinding {
   readonly workerConfigDigest: string;
   readonly daemonConfigDigest: string | null;
   readonly resources: LoopWorkerResources;
+  readonly workerBinding: WorkerExecutionBinding;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -316,19 +325,23 @@ function boundedInt(value: unknown, label: string, min: number, max: number): nu
   return value;
 }
 
-function readToolList(value: unknown, label: string): readonly LoopWorkerToolName[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > WORKER_TOOL_NAMES.length) {
+function readToolList<T extends string>(
+  value: unknown,
+  label: string,
+  allowed: readonly T[],
+): readonly T[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > allowed.length) {
     throw new LoopModelError("INVALID_MODEL", `Invalid worker ${label}`);
   }
-  const result: LoopWorkerToolName[] = [];
+  const result: T[] = [];
   for (const item of value) {
-    if (typeof item !== "string" || !(WORKER_TOOL_NAMES as readonly string[]).includes(item)) {
+    if (typeof item !== "string" || !(allowed as readonly string[]).includes(item)) {
       throw new LoopModelError("INVALID_MODEL", `Invalid worker ${label}`);
     }
-    if (result.includes(item as LoopWorkerToolName)) {
+    if (result.includes(item as T)) {
       throw new LoopModelError("INVALID_MODEL", `Duplicate worker ${label}`);
     }
-    result.push(item as LoopWorkerToolName);
+    result.push(item as T);
   }
   return result;
 }
@@ -347,7 +360,7 @@ interface NormalizedWorkerResourcesConfig {
     readonly reserveTokens: number;
     readonly keepRecentTokens: number;
   };
-  readonly thinkingLevel: string;
+  readonly thinkingLevel: LoopWorkerThinkingLevel;
 }
 
 function validateResourceConfig(value: unknown): NormalizedWorkerResourcesConfig {
@@ -360,8 +373,12 @@ function validateResourceConfig(value: unknown): NormalizedWorkerResourcesConfig
     throw new LoopModelError("INVALID_MODEL", "Invalid worker tool configuration");
   }
   const tools = {
-    worker: readToolList(value.tools.worker, "worker tools"),
-    reviewer: readToolList(value.tools.reviewer, "reviewer tools"),
+    worker: readToolList(value.tools.worker, "worker tools", WORKER_TOOL_NAMES),
+    reviewer: readToolList(
+      value.tools.reviewer,
+      "reviewer tools",
+      WORKER_READ_ONLY_TOOL_NAMES,
+    ),
   };
   if (!isRecord(value.limits) || !onlyKeys(value.limits, [
     "maxOutputTokens", "maxPromptBytes", "maxToolOutputBytes",
@@ -372,7 +389,12 @@ function validateResourceConfig(value: unknown): NormalizedWorkerResourcesConfig
   const limits = {
     maxOutputTokens: boundedInt(value.limits.maxOutputTokens, "maxOutputTokens", 1, 1_000_000),
     maxPromptBytes: boundedInt(value.limits.maxPromptBytes, "maxPromptBytes", 256, 1024 * 1024),
-    maxToolOutputBytes: boundedInt(value.limits.maxToolOutputBytes, "maxToolOutputBytes", 1, 1024 * 1024),
+    maxToolOutputBytes: boundedInt(
+      value.limits.maxToolOutputBytes,
+      "maxToolOutputBytes",
+      64,
+      16 * 1024 * 1024,
+    ),
     toolHeadroomTokens: boundedInt(value.limits.toolHeadroomTokens, "toolHeadroomTokens", 0, 1_000_000),
     marginTokens: boundedInt(value.limits.marginTokens, "marginTokens", 0, 1_000_000),
   };
@@ -398,14 +420,18 @@ function validateResourceConfig(value: unknown): NormalizedWorkerResourcesConfig
       !(THINKING_LEVELS as readonly string[]).includes(value.thinkingLevel)) {
     throw new LoopModelError("INVALID_MODEL", "Invalid worker thinking level");
   }
-  return {
-    version: 1,
+  const config = {
+    version: 1 as const,
     tools,
     limits,
     retry,
     compaction,
-    thinkingLevel: value.thinkingLevel,
+    thinkingLevel: value.thinkingLevel as LoopWorkerThinkingLevel,
   };
+  if (!workerBindingResourcesSchema.safeParse(config).success) {
+    throw new LoopModelError("INVALID_MODEL", "Invalid worker resources");
+  }
+  return config;
 }
 
 function parseAuth(value: unknown): ReadonlyMap<string, string> {
@@ -480,12 +506,12 @@ interface LoopModelInfo {
   readonly api: string;
   readonly name: string;
   readonly reasoning: boolean;
-  readonly input: readonly string[];
+  readonly input: readonly ["text"];
   readonly type: "chat";
 }
 
 function optionalStringField(value: unknown, label: string, max = 4096): string | null {
-  if (value === undefined || value === null) return null;
+  if (value === undefined) return null;
   if (typeof value !== "string" || value.length === 0 || value.length > max || CONTROL.test(value)) {
     throw new LoopModelError("INVALID_MODEL", `Invalid worker model ${label}`);
   }
@@ -495,15 +521,86 @@ function optionalStringField(value: unknown, label: string, max = 4096): string 
   return value;
 }
 
-function optionalStringList(value: unknown): readonly string[] | null {
-  if (value === undefined || value === null) return null;
-  if (!Array.isArray(value) || value.length === 0 || value.length > 16 ||
-      value.some((item) =>
-        typeof item !== "string" || item.length === 0 || item.length > 64 ||
-        CONTROL.test(item) || redactText(item) !== item)) {
-    throw new LoopModelError("INVALID_MODEL", "Invalid worker model input list");
+function readInputModalities(value: unknown): readonly ["text"] {
+  if (value === undefined) return ["text"];
+  if (
+    !Array.isArray(value) || value.length !== 1 || value[0] !== "text"
+  ) {
+    throw new LoopModelError("INVALID_MODEL", "Unsupported worker model input modality");
   }
-  return [...value] as string[];
+  return ["text"];
+}
+
+function parseModelEntry(
+  providerId: string,
+  candidate: unknown,
+  providerName: string | null,
+  baseUrl: string,
+  api: string,
+): { readonly id: string; readonly info: LoopModelInfo } {
+  if (!isRecord(candidate)) {
+    throw new LoopModelError("INVALID_MODEL", "Invalid worker model configuration");
+  }
+  const id = candidate.id;
+  if (typeof id !== "string" || !PROVIDER_TOKEN.test(id)) {
+    throw new LoopModelError("INVALID_MODEL", "Invalid worker model configuration");
+  }
+  if (candidate.type !== undefined && candidate.type !== "chat") {
+    throw new LoopModelError("INVALID_MODEL", "Model is unavailable");
+  }
+  if (!onlyKeys(candidate, [
+    "id", "name", "type", "reasoning", "input", "contextWindow", "maxTokens", "cost",
+  ])) {
+    throw new LoopModelError("INVALID_MODEL", "Unsupported worker model setting");
+  }
+  const contextWindow = boundedInt(candidate.contextWindow, "model context window", 1, 10_000_000);
+  const maxTokens = boundedInt(candidate.maxTokens, "model max tokens", 1, 10_000_000);
+  if (!validCostRates(candidate.cost)) {
+    throw new LoopModelError("INVALID_MODEL", "Model pricing is unavailable");
+  }
+  const configuredName = optionalStringField(candidate.name, "name", 256);
+  let reasoning = false;
+  if (candidate.reasoning !== undefined) {
+    if (typeof candidate.reasoning !== "boolean") {
+      throw new LoopModelError("INVALID_MODEL", "Invalid worker model reasoning flag");
+    }
+    reasoning = candidate.reasoning;
+  }
+  const input = readInputModalities(candidate.input);
+  const info: LoopModelInfo = {
+    providerName,
+    contextWindow,
+    maxTokens,
+    costRates: {
+      input: candidate.cost.input,
+      output: candidate.cost.output,
+      cacheRead: candidate.cost.cacheRead,
+      cacheWrite: candidate.cost.cacheWrite,
+    },
+    baseUrl,
+    api,
+    name: configuredName ?? id,
+    reasoning,
+    input,
+    type: "chat",
+  };
+  if (!workerBindingModelSchema.safeParse({
+    provider: providerId,
+    providerName: info.providerName,
+    id,
+    type: info.type,
+    name: info.name,
+    reasoning: info.reasoning,
+    input: info.input,
+    baseUrl: info.baseUrl,
+    api: info.api,
+    contextWindow: info.contextWindow,
+    maxTokens: info.maxTokens,
+    cost: info.costRates,
+  }).success) {
+    throw new LoopModelError("INVALID_MODEL", "Invalid worker model configuration");
+  }
+  return { id, info };
 }
 
 function findModelEntry(
@@ -519,91 +616,67 @@ function findModelEntry(
   }
   if (models.$schema !== undefined &&
       (typeof models.$schema !== "string" || models.$schema.length === 0 ||
-        models.$schema.length > 4096 || CONTROL.test(models.$schema))) {
+        models.$schema.length > 4096 || CONTROL.test(models.$schema) ||
+        redactText(models.$schema) !== models.$schema)) {
     throw new LoopModelError("INVALID_MODEL", "Invalid worker model configuration");
   }
   validateModelsSafety(models);
-  const providerConfig = models.providers[provider];
-  if (
-    !isRecord(providerConfig) ||
-    !onlyKeys(providerConfig, ["name", "baseUrl", "api", "models"]) ||
-    !Array.isArray(providerConfig.models)
-  ) {
-    throw new LoopModelError("INVALID_MODEL", "Worker model provider configuration is unsupported");
+  const providerIds = Object.keys(models.providers);
+  if (providerIds.length === 0) {
+    throw new LoopModelError("INVALID_MODEL", "Invalid worker model configuration");
   }
-  const providerName = optionalStringField(providerConfig.name, "provider name", 256);
-  const baseUrl = optionalStringField(providerConfig.baseUrl, "base URL");
-  if (baseUrl === null) {
-    throw new LoopModelError("INVALID_MODEL", "Model endpoint is unavailable");
-  }
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]+@/.test(baseUrl)) {
-    throw new LoopModelError("INVALID_MODEL", "Model endpoint must not contain credentials");
-  }
-  const api = optionalStringField(providerConfig.api, "API", 64);
-  if (api === null) {
-    throw new LoopModelError("INVALID_MODEL", "Model API is unavailable");
-  }
-  let entry: Record<string, unknown> | undefined;
-  let matches = 0;
-  for (const candidate of providerConfig.models) {
-    if (!isRecord(candidate)) {
-      throw new LoopModelError("INVALID_MODEL", "Invalid worker model configuration");
+  let selected: LoopModelInfo | undefined;
+  for (const providerId of providerIds) {
+    if (!PROVIDER_TOKEN.test(providerId)) {
+      throw new LoopModelError("INVALID_MODEL", "Worker model provider configuration is unsupported");
     }
-    if (candidate.id !== modelId) continue;
-    matches += 1;
-    if (matches > 1) {
-      throw new LoopModelError("INVALID_MODEL", "Worker model id is ambiguous");
+    const providerConfig = models.providers[providerId];
+    if (
+      !isRecord(providerConfig) ||
+      !onlyKeys(providerConfig, ["name", "baseUrl", "api", "models"]) ||
+      !Array.isArray(providerConfig.models) ||
+      providerConfig.models.length === 0
+    ) {
+      throw new LoopModelError("INVALID_MODEL", "Worker model provider configuration is unsupported");
     }
-    entry = candidate;
+    const providerName = optionalStringField(providerConfig.name, "provider name", 256);
+    const baseUrl = optionalStringField(providerConfig.baseUrl, "base URL");
+    if (baseUrl === null) {
+      throw new LoopModelError("INVALID_MODEL", "Model endpoint is unavailable");
+    }
+    if (
+      /\s/.test(baseUrl) || baseUrl.startsWith("!") || baseUrl.startsWith("$") ||
+      /^[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s@]*@/.test(baseUrl)
+    ) {
+      throw new LoopModelError("INVALID_MODEL", "Model endpoint must not contain credentials");
+    }
+    const api = optionalStringField(providerConfig.api, "API", 64);
+    if (api === null) {
+      throw new LoopModelError("INVALID_MODEL", "Model API is unavailable");
+    }
+    const seen = new Set<string>();
+    for (const candidate of providerConfig.models) {
+      const parsed = parseModelEntry(providerId, candidate, providerName, baseUrl, api);
+      if (seen.has(parsed.id)) {
+        throw new LoopModelError("INVALID_MODEL", "Worker model id is ambiguous");
+      }
+      seen.add(parsed.id);
+      if (providerId === provider && parsed.id === modelId) {
+        selected = parsed.info;
+      }
+    }
   }
-  if (entry === undefined) {
+  if (selected === undefined) {
     throw new LoopModelError("INVALID_MODEL", "Model is unavailable");
   }
-  if (entry.type !== undefined && entry.type !== "chat") {
-    throw new LoopModelError("INVALID_MODEL", "Model is unavailable");
-  }
-  if (!onlyKeys(entry, [
-    "id", "name", "type", "reasoning", "input", "contextWindow", "maxTokens", "cost",
-  ])) {
-    throw new LoopModelError("INVALID_MODEL", "Unsupported worker model setting");
-  }
-  const contextWindow = boundedInt(entry.contextWindow, "model context window", 1, 10_000_000);
-  const maxTokens = boundedInt(entry.maxTokens, "model max tokens", 1, 10_000_000);
-  if (!validCostRates(entry.cost)) {
-    throw new LoopModelError("INVALID_MODEL", "Model pricing is unavailable");
-  }
-  const configuredName = optionalStringField(entry.name, "name", 256);
-  let reasoning = false;
-  if (entry.reasoning !== undefined) {
-    if (typeof entry.reasoning !== "boolean") {
-      throw new LoopModelError("INVALID_MODEL", "Invalid worker model reasoning flag");
-    }
-    reasoning = entry.reasoning;
-  }
-  const input = optionalStringList(entry.input);
-  return {
-    providerName,
-    contextWindow,
-    maxTokens,
-    costRates: {
-      input: entry.cost.input,
-      output: entry.cost.output,
-      cacheRead: entry.cost.cacheRead,
-      cacheWrite: entry.cost.cacheWrite,
-    },
-    baseUrl,
-    api,
-    name: configuredName ?? modelId,
-    reasoning,
-    input: input ?? ["text"],
-    type: "chat",
-  };
+  return selected;
 }
 
 interface InternalLoopResources {
   readonly resources: LoopWorkerResources;
   readonly config: NormalizedWorkerResourcesConfig;
   readonly modelInfo: LoopModelInfo;
+  readonly workerBinding: WorkerExecutionBinding;
   readonly auth: ReadonlyMap<string, string>;
 }
 
@@ -660,7 +733,29 @@ function loadInternalLoopResources(
       costRates: modelInfo.costRates,
     },
   };
-  return { resources, config, modelInfo, auth };
+  let workerBinding: WorkerExecutionBinding;
+  try {
+    workerBinding = createWorkerExecutionBinding({
+      resources: config,
+      model: {
+        provider: contract.model.provider,
+        providerName: modelInfo.providerName,
+        id: contract.model.model,
+        type: modelInfo.type,
+        name: modelInfo.name,
+        reasoning: modelInfo.reasoning,
+        input: modelInfo.input,
+        baseUrl: modelInfo.baseUrl,
+        api: modelInfo.api,
+        contextWindow: modelInfo.contextWindow,
+        maxTokens: modelInfo.maxTokens,
+        cost: { ...modelInfo.costRates },
+      },
+    });
+  } catch {
+    throw new LoopModelError("INVALID_MODEL", "Invalid worker model binding");
+  }
+  return { resources, config, modelInfo, workerBinding, auth };
 }
 
 function contractStrings(contract: GoalContract): readonly string[] {
@@ -788,6 +883,7 @@ export function computeLoopConfigBinding(
     workerConfigDigest,
     daemonConfigDigest: daemonDigest,
     resources: internal.resources,
+    workerBinding: internal.workerBinding,
   };
 }
 
@@ -804,11 +900,12 @@ export function assertLoopConfigBinding(
 ): LoopConfigBinding {
   const binding = computeLoopConfigBinding(home, contract, daemonConfigDigest);
   const stored = parseLoopBinding(store.getMetadata(loopBindingMetadataKey(loopId)));
+  if (stored === null) throw new LoopBindingError();
   if (daemonConfigDigest !== undefined) {
-    if (stored === null || stored.configDigest !== binding.configDigest) {
+    if (stored.configDigest !== binding.configDigest) {
       throw new LoopBindingError();
     }
-  } else if (stored !== null && stored.workerConfigDigest !== binding.workerConfigDigest) {
+  } else if (stored.workerConfigDigest !== binding.workerConfigDigest) {
     throw new LoopBindingError();
   }
   return binding;
@@ -1177,7 +1274,8 @@ class RunnerImpl implements LoopRunner {
       this.daemonConfigDigest,
     );
     if (current.configDigest !== expected.configDigest ||
-        current.workerConfigDigest !== expected.workerConfigDigest) {
+        current.workerConfigDigest !== expected.workerConfigDigest ||
+        !workerExecutionBindingsEqual(current.workerBinding, expected.workerBinding)) {
       throw new LoopBindingError();
     }
     return current;
@@ -2029,13 +2127,7 @@ class RunnerImpl implements LoopRunner {
     }
 
     try {
-      assertLoopConfigBinding(
-        this.store,
-        this.home,
-        loopId,
-        contract,
-        this.daemonConfigDigest,
-      );
+      binding = this.assertCurrentBinding(loopId, contract, binding);
     } catch (error) {
       await this.cancelUnusedReservation(
         loopId,
@@ -2054,9 +2146,9 @@ class RunnerImpl implements LoopRunner {
       taskId: task.taskId,
       instructions: [],
       handoff: continuationHandoff,
-      contextWindowTokens: resources.model.contextWindow,
-      overhead: deriveOverhead("worker", resources),
-      limits: { maxPromptBytes: resources.limits.maxPromptBytes },
+      contextWindowTokens: binding.resources.model.contextWindow,
+      overhead: deriveOverhead("worker", binding.resources),
+      limits: { maxPromptBytes: binding.resources.limits.maxPromptBytes },
       assignmentId: `asg-w-${token}-${attempt.ordinal}`,
       loopId,
       runId: run.runId,
@@ -2065,6 +2157,7 @@ class RunnerImpl implements LoopRunner {
       reservationId: reserved.reservation.reservationId,
       epoch,
       cwd: workspace.worktreePath,
+      binding: binding.workerBinding,
     });
     if (!built.ok) {
       await this.cancelUnusedReservation(
@@ -2658,13 +2751,14 @@ class RunnerImpl implements LoopRunner {
     if (loopForVerify.desired !== "running" || loopForVerify.observed !== "active") {
       return "done";
     }
-    let reviewerResources: LoopWorkerResources;
+    let reviewerBinding: LoopConfigBinding;
     try {
-      reviewerResources = this.assertCurrentBinding(loopId, contract, configuration).resources;
+      reviewerBinding = this.assertCurrentBinding(loopId, contract, configuration);
     } catch (error) {
       await this.blockConfigFailure(loopId, error);
       return "done";
     }
+    const reviewerResources = reviewerBinding.resources;
     const evidenceId = `ev-${token}-${attemptOrdinal}`;
     const reviewerAttemptId = `r-${token}-${attemptOrdinal}`;
     const reviewerConfig: ReviewerConfig = {
@@ -2678,6 +2772,7 @@ class RunnerImpl implements LoopRunner {
       pricing: { kind: "priced" },
       environment: workerEnvironment(reviewerResources),
       timeouts: reviewerTimeouts(slice.durationMs),
+      binding: reviewerBinding.workerBinding,
     };
     let verification: VerifyCandidateResult;
     try {
@@ -2932,7 +3027,14 @@ class RunnerImpl implements LoopRunner {
       // Recheck at the real fork boundary after P6 checks and reservation so a
       // check or concurrent writer cannot drift execution config silently.
       try {
-        this.assertCurrentBinding(loopId, contract, expectedBinding);
+        const current = this.assertCurrentBinding(loopId, contract, expectedBinding);
+        const requestBinding = request.assignment.binding;
+        if (
+          requestBinding === undefined ||
+          !workerExecutionBindingsEqual(requestBinding, current.workerBinding)
+        ) {
+          throw new LoopBindingError();
+        }
       } catch (error) {
         throw new ReviewerDispatchError(false, { cause: error });
       }

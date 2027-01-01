@@ -24,12 +24,15 @@ import {
   MAX_WORKER_OBSERVATIONS,
   MAX_WORKER_USAGE_REPORTS,
   validateWorkerAssignment,
+  workerExecutionBindingsEqual,
   workerHandoffSchema,
   workerObservationSchema,
   type WorkerAbortReason,
   type WorkerAdapter,
   type WorkerAdapterIO,
   type WorkerAssignment,
+  type WorkerBindingModel,
+  type WorkerExecutionBinding,
   type WorkerObservation,
   type WorkerUsageReport,
 } from "@looper/protocol";
@@ -40,6 +43,7 @@ import {
   estimateWorkerTokens,
   isExplicitlyUnpricedModel,
   toolNamesForRole,
+  workerExecutionBindingFor,
   workerHasCredential,
   type LoadedWorkerResources,
   type WorkerToolName,
@@ -271,6 +275,46 @@ function extractCostRates(cost: unknown): CostRates | undefined {
   return rates;
 }
 
+function modelMatchesBinding(model: unknown, binding: WorkerBindingModel): boolean {
+  if (!isRecord(model)) return false;
+  if (
+    model.provider !== binding.provider || model.id !== binding.id ||
+    model.name !== binding.name || model.api !== binding.api ||
+    model.baseUrl !== binding.baseUrl || model.reasoning !== binding.reasoning
+  ) {
+    return false;
+  }
+  if (model.type !== undefined && model.type !== "chat") return false;
+  if (
+    !Array.isArray(model.input) || model.input.length !== 1 ||
+    model.input[0] !== binding.input[0]
+  ) {
+    return false;
+  }
+  if (
+    model.contextWindow !== binding.contextWindow ||
+    model.maxTokens !== binding.maxTokens
+  ) {
+    return false;
+  }
+  if (!isRecord(model.cost)) return false;
+  const cost = model.cost;
+  if (cost.tiers !== undefined || cost.imageOutput !== undefined) return false;
+  if (
+    cost.input !== binding.cost.input || cost.output !== binding.cost.output ||
+    cost.cacheRead !== binding.cost.cacheRead || cost.cacheWrite !== binding.cost.cacheWrite
+  ) {
+    return false;
+  }
+  for (const key of [
+    "headers", "compat", "thinkingLevelMap", "promptCache", "inputLimits",
+    "samplingParams", "samplingParamsByThinkingLevel",
+  ]) {
+    if (model[key] !== undefined) return false;
+  }
+  return true;
+}
+
 function safeAddMicros(a: number, b: number): number {
   if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) return Number.MAX_SAFE_INTEGER;
   const sum = a + b;
@@ -450,6 +494,7 @@ class PiRun {
   private modelRuntime: ModelRuntime | undefined;
   private unsubscribe: (() => void) | undefined;
   private rates: CostRates | undefined;
+  private binding: WorkerExecutionBinding | undefined;
   private effectiveMaxOutputTokens = 1;
   private effectiveMaxIterations = 1;
   private totalIterations = 0;
@@ -930,8 +975,70 @@ class PiRun {
     };
   }
 
+  private verifyRuntimeBinding(
+    runtime: ModelRuntime,
+    binding: WorkerExecutionBinding,
+  ): NonNullable<ReturnType<ModelRuntime["getModel"]>> {
+    if (runtime.getError() !== undefined) {
+      throw new PreflightError("Worker model runtime is unavailable");
+    }
+    const provider = runtime.getProvider(binding.model.provider);
+    if (
+      provider === undefined || provider.id !== binding.model.provider ||
+      (binding.model.providerName !== null && provider.name !== binding.model.providerName)
+    ) {
+      throw new PreflightError("Effective model provider does not match the authorization binding");
+    }
+    const model = runtime.getModel(binding.model.provider, binding.model.id);
+    if (model === undefined) {
+      throw new PreflightError("Model provider or model is unavailable");
+    }
+    if (!modelMatchesBinding(model, binding.model)) {
+      throw new PreflightError("Effective model does not match the authorization binding");
+    }
+    return model;
+  }
+
+  private async verifyRuntimeAuth(
+    runtime: ModelRuntime,
+    binding: WorkerExecutionBinding,
+  ): Promise<void> {
+    const expected = this.resources.auth.get(binding.model.provider);
+    if (expected === undefined) {
+      throw new PreflightError("Provider credentials are unavailable");
+    }
+    let resolution: Awaited<ReturnType<ModelRuntime["getAuth"]>>;
+    try {
+      resolution = await runtime.getAuth(binding.model.provider);
+    } catch {
+      throw new PreflightError("Provider credentials are unavailable");
+    }
+    if (resolution === undefined || resolution.auth.apiKey !== expected) {
+      throw new PreflightError("Provider credentials are unavailable");
+    }
+    if (
+      resolution.auth.baseUrl !== undefined &&
+      resolution.auth.baseUrl !== binding.model.baseUrl
+    ) {
+      throw new PreflightError("Effective provider endpoint does not match the authorization binding");
+    }
+  }
+
   private handleBeforeProviderRequest(event: unknown, ctx: unknown): void {
     if (this.shouldStop()) return;
+    if (this.modelRuntime !== undefined && this.binding !== undefined) {
+      try {
+        this.verifyRuntimeBinding(this.modelRuntime, this.binding);
+      } catch (error) {
+        this.stopForFailure(
+          error instanceof PreflightError
+            ? error.message
+            : "Worker model runtime is unavailable",
+        );
+        this.abortActiveSession();
+        return;
+      }
+    }
     const signal = isRecord(ctx) && ctx.signal instanceof AbortSignal ? ctx.signal : undefined;
     if (signal?.aborted) return;
     if (this.currentBucket !== undefined) {
@@ -1460,13 +1567,33 @@ class PiRun {
         this.finalizeUsage();
         return;
       }
+      const binding = this.assignment.binding;
+      if (binding === undefined) {
+        throw new PreflightError("Worker authorization binding is unavailable");
+      }
+      const provider = this.assignment.model.provider;
+      const modelId = this.assignment.model.model;
+      if (binding.model.provider !== provider || binding.model.id !== modelId) {
+        throw new PreflightError("Worker authorization binding does not match the assignment model");
+      }
+      if (!workerHasCredential(this.resources, provider)) {
+        throw new PreflightError("Provider credentials are unavailable");
+      }
+      const loadedBinding = workerExecutionBindingFor(this.resources, provider, modelId);
+      if (loadedBinding === undefined) {
+        throw new PreflightError("Model provider or model is unavailable");
+      }
+      if (!workerExecutionBindingsEqual(loadedBinding, binding)) {
+        throw new PreflightError("Worker authorization binding does not match loaded resources");
+      }
       let runtime: ModelRuntime;
       try {
-        runtime = await createWorkerModelRuntime(this.resources);
+        runtime = await createWorkerModelRuntime(this.resources, { provider, modelId });
       } catch {
         throw new PreflightError("Worker model runtime is unavailable");
       }
       this.modelRuntime = runtime;
+      this.binding = binding;
       if (this.shouldStop()) {
         if (this.parentAborted) {
           this.finalizeUsage();
@@ -1474,15 +1601,8 @@ class PiRun {
         }
         throw new PreflightError(this.failure ?? "Worker resources are unavailable");
       }
-      const provider = this.assignment.model.provider;
-      const modelId = this.assignment.model.model;
-      if (!workerHasCredential(this.resources, provider)) {
-        throw new PreflightError("Provider credentials are unavailable");
-      }
-      const baseModel = runtime.getModel(provider, modelId);
-      if (baseModel === undefined) {
-        throw new PreflightError("Model provider or model is unavailable");
-      }
+      const baseModel = this.verifyRuntimeBinding(runtime, binding);
+      await this.verifyRuntimeAuth(runtime, binding);
       if (isExplicitlyUnpricedModel(this.resources, provider, modelId)) {
         throw new PreflightError("Model pricing is unavailable");
       }
@@ -1536,6 +1656,7 @@ class PiRun {
         }
         throw new PreflightError(this.failure ?? "Pi session stopped before prompt");
       }
+      this.verifyRuntimeBinding(runtime, binding);
       const prompt = this.redactor.redact(buildWorkerPrompt(this.assignment));
       this.validatePromptAndBudget(prompt);
       if (this.shouldStop()) {

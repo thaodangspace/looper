@@ -12,6 +12,7 @@ import {
   workerHandoffSchema,
   type WorkerAssignment,
   type WorkerContext,
+  type WorkerExecutionBinding,
   type WorkerLimits,
   type WorkerRole,
 } from "@looper/protocol";
@@ -81,6 +82,7 @@ export interface WorkerAssignmentRequest extends WorkerContextRequest {
   readonly reservationId: string;
   readonly epoch: number;
   readonly cwd: string;
+  readonly binding?: WorkerExecutionBinding;
 }
 
 export interface WorkerAssignmentReady extends WorkerContextReady {
@@ -332,6 +334,15 @@ export function buildWorkerContext(input: WorkerContextRequest): BuildWorkerCont
 export function buildWorkerAssignment(
   input: WorkerAssignmentRequest,
 ): BuildWorkerAssignmentResult {
+  if (
+    input.binding !== undefined &&
+    input.contextWindowTokens !== input.binding.model.contextWindow
+  ) {
+    return blocked(
+      "ASSIGNMENT_INVALID",
+      "Assignment context window does not match the worker authorization binding",
+    );
+  }
   const contextResult = buildWorkerContext(input);
   if (!contextResult.ok) return contextResult;
   const assignmentCandidate = {
@@ -351,6 +362,7 @@ export function buildWorkerAssignment(
     },
     limits: contextResult.limits,
     context: contextResult.context,
+    ...(input.binding === undefined ? {} : { binding: input.binding }),
   };
   let assignment: WorkerAssignment;
   try {

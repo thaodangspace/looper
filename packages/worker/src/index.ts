@@ -21,8 +21,8 @@ export {
   WORKER_THINKING_LEVELS, WORKER_TOOL_NAMES, WorkerResourceError,
   buildWorkerPrompt, buildWorkerSystemPrompt, createWorkerModelRuntime,
   estimateWorkerTokens, isExplicitlyUnpricedModel, loadWorkerResources,
-  toolNamesForRole, workerHasCredential,
-  type LoadedWorkerResources, type WorkerCompactionConfig, type WorkerResourceConfig,
-  type WorkerResourceErrorReason, type WorkerRetryConfig, type WorkerThinkingLevel,
-  type WorkerToolName,
+  toolNamesForRole, workerExecutionBindingFor, workerHasCredential,
+  type LoadedWorkerResources, type WorkerCompactionConfig, type WorkerReadOnlyToolName,
+  type WorkerResourceConfig, type WorkerResourceErrorReason, type WorkerRetryConfig,
+  type WorkerThinkingLevel, type WorkerToolName,
 } from "./resources.js";

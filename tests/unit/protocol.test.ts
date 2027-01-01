@@ -1,7 +1,10 @@
 import {
-  ActiveFrameReader, assertInstallation, decodeActiveFrame, decodeFrame, encodeActiveFrame,
-  encodeFrame, FrameReader, HELLO_CAPABILITIES, LOOP_HELLO_OPT_IN, LOOP_METHODS, MAX_FRAME_BYTES,
+  ActiveFrameReader, assertInstallation, createWorkerExecutionBinding, decodeActiveFrame,
+  decodeFrame, decodeWorkerMessage, encodeActiveFrame, encodeFrame, encodeWorkerMessage,
+  FrameReader, HELLO_CAPABILITIES, LOOP_HELLO_OPT_IN, LOOP_METHODS, MAX_FRAME_BYTES,
   negotiateHello, ProtocolError, validateActiveFrame, validateFrame,
+  validateWorkerAssignment, validateWorkerExecutionBinding, validateWorkerMessage,
+  workerExecutionBindingSchema, workerExecutionBindingsEqual,
   type ActiveClientFrame, type ActiveServerFrame, type ClientFrame, type Direction,
   type Frame, type ServerFrame,
 } from "@looper/protocol";
@@ -290,5 +293,110 @@ describe("active loop frames and capabilities", () => {
     expect(roundTrip).toEqual(activeWelcome);
     rejected({ ...welcome, result: { ...welcome.result, capabilities: ["daemon.status", "loop.amend"] } }, "server");
     rejected({ ...welcome, result: { ...welcome.result, capabilities: ["daemon.status", "daemon.status"] } }, "server");
+  });
+});
+
+describe("worker authorization binding", () => {
+  const resources = {
+    version: 1 as const,
+    tools: { worker: ["read", "edit"] as const, reviewer: ["read"] as const },
+    limits: {
+      maxOutputTokens: 128,
+      maxPromptBytes: 16 * 1024,
+      maxToolOutputBytes: 1024,
+      toolHeadroomTokens: 32,
+      marginTokens: 16,
+    },
+    retry: { maxRetries: 0, baseDelayMs: 5, maxAgentDelayMs: 100 },
+    compaction: { enabled: false, reserveTokens: 100, keepRecentTokens: 50 },
+    thinkingLevel: "off" as const,
+  };
+  const model = {
+    provider: "fixture",
+    providerName: null,
+    id: "fixture-model",
+    type: "chat" as const,
+    name: "Fixture Model",
+    reasoning: false,
+    input: ["text"] as const,
+    baseUrl: "http://127.0.0.1:1234/v1",
+    api: "openai-completions",
+    contextWindow: 16_000,
+    maxTokens: 256,
+    cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+  };
+  const binding = createWorkerExecutionBinding({ resources, model });
+  const assignment = {
+    assignmentId: "assignment-1",
+    loopId: "loop-1",
+    runId: "run-1",
+    taskId: "task-1",
+    attemptId: "attempt-1",
+    leaseId: "lease-1",
+    reservationId: "reservation-1",
+    epoch: 1,
+    role: "worker",
+    cwd: "/tmp/worktree",
+    model: { provider: "fixture", model: "fixture-model" },
+    limits: { maxIterations: 10, maxToolCalls: 20, maxDurationMs: 5_000, maxCostMicros: 100_000 },
+    context: {
+      goal: "Fix the fixture",
+      instructions: [],
+      acceptance: [{ id: "A1", statement: "Fixture passes" }],
+      handoff: null,
+    },
+    binding,
+  };
+
+  test("validates strict non-secret bindings and couples assignments to the selected model", () => {
+    expect(workerExecutionBindingSchema.safeParse(binding).success).toBe(true);
+    expect(validateWorkerExecutionBinding(structuredClone(binding))).toEqual(binding);
+    expect(workerExecutionBindingsEqual(binding, structuredClone(binding))).toBe(true);
+    expect(workerExecutionBindingsEqual(binding, {
+      ...binding,
+      model: { ...binding.model, baseUrl: "http://127.0.0.1:4321/v1" },
+    })).toBe(false);
+    expect(workerExecutionBindingsEqual(binding, {
+      ...binding,
+      model: { ...binding.model, cost: { ...binding.model.cost, input: 9 } },
+    })).toBe(false);
+
+    const validated = validateWorkerAssignment(assignment);
+    expect(validated.binding).toEqual(binding);
+    const message = {
+      v: 1 as const, kind: "assign" as const, sequence: 1, workerId: "worker-1",
+      heartbeatIntervalMs: 1_000, assignment: validated,
+    };
+    expect(validateWorkerMessage(message, "daemon")).toEqual(message);
+    expect(decodeWorkerMessage(encodeWorkerMessage(message, "daemon"), "daemon")).toEqual(message);
+
+    const { binding: _omitted, ...legacy } = assignment;
+    expect(validateWorkerAssignment(legacy).binding).toBeUndefined();
+    expect(() => validateWorkerAssignment({
+      ...assignment,
+      model: { provider: "fixture", model: "other-model" },
+    })).toThrow(ProtocolError);
+
+    for (const bad of [
+      { ...binding, extra: true },
+      { ...binding, resources: { ...binding.resources, extra: true } },
+      { ...binding, resources: { ...binding.resources, thinkingLevel: "turbo" } },
+      { ...binding, resources: { ...binding.resources, tools: { worker: ["read", "read"], reviewer: ["read"] } } },
+      { ...binding, model: { ...binding.model, input: ["image"] } },
+      { ...binding, model: { ...binding.model, input: ["text", "image"] } },
+      { ...binding, model: { ...binding.model, baseUrl: "http://user:pass@127.0.0.1/v1" } },
+      { ...binding, model: { ...binding.model, baseUrl: "$UNTRUSTED_MODEL_URL" } },
+      { ...binding, model: { ...binding.model, baseUrl: "https://example.invalid/{location}/v1" } },
+      { ...binding, model: { ...binding.model, baseUrl: "https://api.openai.com/v1?token=secretvalue" } },
+      { ...binding, model: { ...binding.model, api: "!command" } },
+      { ...binding, model: { ...binding.model, api: "unknown-chat-api" } },
+      { ...binding, model: { ...binding.model, api: "google-vertex" } },
+      { ...binding, model: { ...binding.model, api: "bedrock-converse-stream" } },
+      { ...binding, model: { ...binding.model, cost: { ...binding.model.cost, input: -1 } } },
+      { ...binding, model: { ...binding.model, extra: "field" } },
+    ]) {
+      expect(() => validateWorkerExecutionBinding(bad)).toThrow(ProtocolError);
+      expect(() => validateWorkerAssignment({ ...assignment, binding: bad })).toThrow(ProtocolError);
+    }
   });
 });
