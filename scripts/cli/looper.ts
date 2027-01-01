@@ -10,6 +10,9 @@ const usage = `Run from the target Git worktree root:
   record TICKET                   reconcile the parent's local commit
   retry TICKET                    stdin: reason (legacy) or JSON {op,claim,writer,reason,carry,invalidate} (adaptive; in ready, carry "none" with the previous claim after inspecting drift)
   abandon TICKET                  stdin: user-approved reason; preserves files
+  extend TICKET FILE...           stdin: JSON {reason, approvedBy}; add files to the phase scope (legacy only)
+  amend-preview [PLAN [SPEC]]     read-only: digest and changed phases of the pinned (or given) documents
+  amend TICKET [PLAN [SPEC]]      stdin: JSON {reason, approvedBy, digest}; replace the pin (digest from amend-preview)
 Adaptive writer tasks (bounded stdin, active claim only):
   task-add TICKET CLAIM OP        stdin: JSON {finding, tasks[]}
   task-start TICKET CLAIM OP      stdin: JSON {task}
@@ -37,7 +40,7 @@ const args = process.argv.slice(2);
 try {
   if (!args.length || args[0] === '--help') console.log(usage);
   else {
-    const needsStdin = ['submit', 'review', 'retry', 'abandon', 'task-add', 'task-start', 'task-checkpoint', 'task-replace', 'finding', 'decision'].includes(args[0]);
+    const needsStdin = ['submit', 'review', 'retry', 'abandon', 'extend', 'amend', 'task-add', 'task-start', 'task-checkpoint', 'task-replace', 'finding', 'decision'].includes(args[0]);
     const stdin = needsStdin ? await input() : '';
     console.log(JSON.stringify(execute(args, stdin)));
   }

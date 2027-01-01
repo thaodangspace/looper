@@ -56,7 +56,7 @@ function sandbox(t: TestContext) {
 
 test('indexes headings and verification, not fenced examples, unordered or stale plans', () => {
   assert.equal(phases('```md\n## Phase 99: fake\n```\n' + plan).length, 2);
-  for (const invalid of ['# nothing', plan.replace('Phase 2', 'Phase 3'), plan.replace('### Verification', 'No gates'),
+  for (const invalid of ['# nothing', plan.replace('Phase 1', 'Phase 3'), plan.replace('### Verification', 'No gates'),
     plan + 'Locked at: abc', plan + '```', 'status: blocked-pending-review\n' + plan]) {
     assert.throws(() => phases(invalid));
   }
@@ -93,7 +93,7 @@ test('refuses filled Locked at and inactive status forms, naming line and phase'
     assert.throws(() => phases(twoPhase(`${form}\nVerification: run x`)), /line 3 in Phase 1 \u2014 Add the greeting.*filled Locked at/, form);
   }
   for (const form of ['- **status**: draft', '**Status:** blocked', '* status: superseded']) {
-    assert.throws(() => phases(form + '\n' + twoPhase('Verification: run x')), /line 1 before Phase 1.*inactive status/, form);
+    assert.throws(() => phases(form + '\n' + twoPhase('Verification: run x')), /line 1 before the first phase.*inactive status/, form);
   }
 });
 

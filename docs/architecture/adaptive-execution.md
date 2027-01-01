@@ -22,7 +22,7 @@ Do not add another agent loop, timer, provider, execution service or SDK. The na
 
 ## 1. Separate obligations from tactics
 
-For a new adaptive run, embed a versioned, fenced `looper-phase` JSON block in each numbered phase of the approved Markdown plan. The existing document digest pins it along with the prose and companion spec. Parse the block separately from the heading index. Require explicit adaptive selection, exactly one block per phase and no silent fallback if the format is absent, malformed, mixed or unsupported. Before dispatch, the parent must see the selected mode, protocol version and contract identity echoed by the controller. Older controllers ignore fenced blocks: accepting the Markdown alone does not establish compatibility.
+For a new adaptive run, embed a versioned, fenced `looper-phase` JSON block in each phase of the approved Markdown plan (phases carry stable ids such as `0` or `2R`; manifests bind by document position). The existing document digest pins it along with the prose and companion spec. Parse the block separately from the heading index. Require explicit adaptive selection, exactly one block per phase and no silent fallback if the format is absent, malformed, mixed or unsupported. Before dispatch, the parent must see the selected mode, protocol version and contract identity echoed by the controller. Older controllers ignore fenced blocks: accepting the Markdown alone does not establish compatibility.
 
 Illustrative **non-final** phase:
 
@@ -132,10 +132,10 @@ Retry a known transient failure only after checking that repeating the action is
 |---|---|
 | Reorder ready tasks, split a task, add a regression test in an approved file | Adapt inside the current phase, recording the finding and replacement mapping. |
 | Correct an implementation after independent rejection | Repair under the identical phase contract. A fresh verifier checks the replacement candidate. |
-| New file outside the claim, altered behavior, new dependency or permission, dropped gate, changed phase order | Stop and present the user with the exact delta, affected requirements, prior receipts and expected verification changes. No mutation of pinned inputs. |
+| New file outside the claim, altered behavior, new dependency or permission, dropped gate, changed phase order | Stop and present the user with the exact delta, affected requirements, prior receipts and expected verification changes. Without `amend` there is no mutation of pinned inputs; `extend` never applies (the manifest fixes scope). With `amend` (exact approved digest, D60), pending manifests may change and the contract is recalculated; completed-phase manifests are immutable. |
 | Request to proceed despite failed evidence or depleted budget | Block. No automatic reclassification as a revision. |
 
-For a genuine scope change use the [existing revision handoff](../../references/recovery.md#revisions-and-external-plans). Settle the writer, reconcile Git and any outstanding commit, preserve old documents and receipts, and obtain explicit approval for a new remaining-work plan. Do not carry dirty work into a new run, infer consent from `continuous`, or silently abandon the old run. No automatic in-place graph migration between plans.
+For a genuine scope change to pending phases, `amend` may replace the pending manifests in place (completed immutable, contract recalculated); every changed digest resets the current graph while keeping attempts and spent quotas. Reclaim under the revised scope only after confirming it includes all dirty worker files. The current id cannot move after a claim. Anything `amend` cannot legally do (completed phases, mode switch) uses the [existing revision handoff](../../references/recovery.md#revisions-and-external-plans). Settle the writer, reconcile Git and any outstanding commit, preserve old documents and receipts, and obtain explicit approval for a new remaining-work plan. Do not carry dirty work into a new run, infer consent from `continuous`, or silently abandon the old run. No automatic in-place graph migration between plans other than the explicit, attempt-preserving reset above.
 
 ## 7. Objective-based verification
 

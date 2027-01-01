@@ -36,17 +36,26 @@ export function checkWorkspace(dir: string) {
   if (paths('ls-files', '--unmerged', '-z').length) throw new Error('Unmerged index');
 }
 
-export function changes(): string[] {
+// Pinned plan/spec paths are controlled by their digest pin (and `amend`),
+// not by phase scope: callers pass them as exclusions so an amended pin is
+// not mistaken for worker drift. Staged pinned edits still surface elsewhere
+// through the unstaged-index checks.
+export function changes(excluded: string[] = []): string[] {
+  const skip = new Set(excluded);
   return [...new Set([
     ...paths('diff', '--no-ext-diff', '--ignore-submodules=none', '--name-only', '--no-renames', '-z', 'HEAD', '--'),
     ...paths('ls-files', '--others', '--exclude-standard', '-z', '--'),
-  ])].sort();
+  ])].filter(p => !skip.has(p)).sort();
 }
 
-export function requireClean() {
-  if (changes().length || paths('diff', '--cached', '--name-only', '-z', 'HEAD', '--').length) {
+export function requireClean(excluded: string[] = []) {
+  if (changes(excluded).length || paths('diff', '--cached', '--name-only', '-z', 'HEAD', '--').filter(p => !excluded.includes(p)).length) {
     throw new Error('A clean Git worktree and index are required; preserve unrelated work');
   }
+}
+
+export function fileAt(rev: string, path: string): string {
+  return new TextDecoder('utf8', { fatal: true }).decode(git(['show', `${rev}:${path}`]));
 }
 
 export function validateScope(scope: string[]) {
@@ -61,11 +70,11 @@ export function validateScope(scope: string[]) {
   }
 }
 
-export function candidate(scope: string[], allowStaged = false) {
-  const files = changes();
+export function candidate(scope: string[], allowStaged = false, excluded: string[] = []) {
+  const files = changes(excluded);
   if (!files.length) throw new Error('No changes to verify');
   if (files.some(f => !scope.includes(f))) throw new Error('Changes outside the claimed scope; inspect git status');
-  const staged = paths('diff', '--cached', '--no-renames', '--name-only', '-z', 'HEAD', '--');
+  const staged = paths('diff', '--cached', '--no-renames', '--name-only', '-z', 'HEAD', '--').filter(p => !excluded.includes(p));
   if (staged.length && !allowStaged) throw new Error('Unexpected staged changes; the parent alone stages after review');
   // Build a content identity without modifying the real index or user files.
   const temp = mkdtempSync(join(tmpdir(), 'looper-index-'));
@@ -92,12 +101,19 @@ export function headTree(): string {
 
 // Full visible worktree tree through a temporary index; the real index is untouched.
 // `add -A` captures modifications, additions, and deletions while respecting ignore rules.
-export function snapshotTree(): string {
+export function snapshotTree(excluded: string[] = []): string {
   const temp = mkdtempSync(join(tmpdir(), 'looper-index-'));
   try {
     const index = join(temp, 'index');
     git(['read-tree', 'HEAD'], index);
     git(['add', '-A', '--', '.'], index);
+    // Restore excluded (pinned) paths to their HEAD entries in the temporary
+    // index only, leaving the real index and worktree untouched; a pinned
+    // path absent from HEAD is dropped from the snapshot instead.
+    for (const p of excluded) {
+      try { git(['restore', '--staged', '--source=HEAD', '--', p], index); }
+      catch { git(['rm', '--cached', '--ignore-unmatch', '-q', '--', p], index); }
+    }
     return git(['write-tree'], index).toString().trim();
   } finally {
     rmSync(temp, { recursive: true, force: true });
@@ -118,8 +134,8 @@ export function requireStaged(tree: string) {
   if (line('write-tree') !== tree) throw new Error('Stage exactly the reviewed candidate before sealing');
 }
 
-export function confirmCommit(head: string, base: string, tree: string) {
-  requireClean();
+export function confirmCommit(head: string, base: string, tree: string, excluded: string[] = []) {
+  requireClean(excluded);
   if (line('show', '-s', '--format=%P:%T', head) !== `${base}:${tree}` || line('rev-parse', 'HEAD') !== head) {
     throw new Error('Expected one direct commit of the approved tree');
   }
