@@ -20,7 +20,7 @@ import {
   assertLoopResumeBinding, controlLoopCommandWithOutcome, inspectLoopCommand, listLoopCommand,
   LoopControlError, previewLoopCommand, readLoopLogsCommand, startLoopCommand,
 } from "./controls.js";
-import { createLoopRunner, type LoopRunner } from "./runner.js";
+import { createLoopRunner, redactWithWorkerSecrets, type LoopRunner } from "./runner.js";
 
 const MAX_QUEUE_BYTES = 8 * MAX_FRAME_BYTES;
 const MIN_FRAME_BYTES = 1024;
@@ -665,9 +665,27 @@ class Connection {
     }
   }
 
+  private safeWireMessage(message: string): string {
+    const redacted = redactWithWorkerSecrets(this.context.config.home, message, {
+      maxBytes: 1024,
+    });
+    const cleaned = redacted.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+    return cleaned.length === 0 ? "Loop command failed" : cleaned;
+  }
+
+  private safeSubscriptionId(value: string): string {
+    // Event correlations are delivered verbatim to subscribers, so any
+    // secret-bearing (configured or recognizable) correlation is replaced
+    // rather than streamed. Sequence and type remain intact for cursors.
+    if (redactWithWorkerSecrets(this.context.config.home, value) !== value) {
+      return "redacted";
+    }
+    return /^[a-zA-Z0-9._:-]{1,128}$/.test(value) ? value : "redacted";
+  }
+
   private sendLoopControlError(id: string, error: unknown): void {
     if (error instanceof LoopControlError) {
-      this.sendError(id, error.code, error.message, error.options.retryable === true);
+      this.sendError(id, error.code, this.safeWireMessage(error.message), error.options.retryable === true);
       return;
     }
     if (error instanceof StoreError) {
@@ -804,8 +822,10 @@ class Connection {
           sequence: event.sequence,
           type: event.type,
           timestamp: event.timestamp,
-          correlationId: event.correlationId,
-          ...(event.causationId === undefined ? {} : { causationId: event.causationId }),
+          correlationId: this.safeSubscriptionId(event.correlationId),
+          ...(event.causationId === undefined
+            ? {}
+            : { causationId: this.safeSubscriptionId(event.causationId) }),
         };
         if (!this.sendFrame(frame)) return;
         await yieldToEventLoop();

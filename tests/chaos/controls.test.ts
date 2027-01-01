@@ -1,4 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import {
   chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync,
 } from "node:fs";
@@ -1595,6 +1597,177 @@ describe("controls, races and recovery", () => {
     });
     await client.close();
     await daemon.stop("SIGTERM");
+  }, 30_000);
+
+  test("F09/R2: secret-bearing control keys never persist and legacy control receipts replay exactly", async () => {
+    const fixture = await makeFixture({ handler: () => ({ kind: "stall" }) });
+    const facts = await readWorkspaceFacts(fixture.repo.projectRoot);
+    const contract = createGoalContract({
+      goal: "R2 secret receipt controls",
+      acceptance: [{ id: "A1", statement: "Fixture passes" }],
+      checks: [{ id: "unit", argv: ["true"], timeoutMs: 1_000 }],
+      review: { path: "independent", required: true },
+      policy: { mode: "goal", delivery: "local" },
+      limits: {
+        maxAttempts: 4, maxIterations: 8, maxToolCalls: 10,
+        maxDurationMs: 60_000, maxCostMicros: 100_000,
+      },
+      model: { provider: "fixture", model: "fixture-model" },
+      project: facts.project,
+      baseSha: facts.baseSha,
+      excludedDirtyPaths: facts.excludedDirtyPaths,
+    });
+    const opaqueKey = "OpaqueChaosStartKey123456";
+    const recognizableKey = "sk-chaosPauseCanary1234567890";
+    const resumeKey = "OpaqueChaosResumeKey123456";
+    const stopKey = "sk-chaosStopCanary1234567890";
+    const secretKeys = [opaqueKey, recognizableKey, resumeKey, stopKey];
+    const store = openStore(fixture.home.home, { clock: () => new Date(0) });
+    try {
+      store.applyOnce("loop", "seed-r2-loop", {}, (ctx) => ctx.startGoal({
+        loopId: "r2-loop",
+        runId: "r2-run",
+        taskId: "r2-task",
+        actor: "user",
+        contract,
+        confirmedDigest: contract.contentDigest,
+        key: opaqueKey,
+      }));
+      const paused = controlLoopCommand(store, {
+        method: "pause",
+        loopId: "r2-loop",
+        expectedRevision: 1,
+      }, recognizableKey);
+      expect(paused).toMatchObject({ desired: "paused", revision: 2 });
+      const drained = store.applyOnce("loop", "drain-r2-loop", {}, (ctx) =>
+        ctx.transitionLoop({
+          loopId: "r2-loop",
+          event: { type: "run.drained", expectedRevision: 2 },
+        }));
+      if (!drained.result.accepted) throw new Error("drain failed");
+      const pausedRevision = drained.result.loop.revision;
+      expect(controlLoopCommand(store, {
+        method: "pause",
+        loopId: "r2-loop",
+        expectedRevision: 1,
+      }, recognizableKey)).toEqual(paused);
+      let conflictError: unknown;
+      try {
+        controlLoopCommand(store, {
+          method: "pause",
+          loopId: "r2-loop",
+          expectedRevision: 2,
+        }, recognizableKey);
+      } catch (caught) {
+        conflictError = caught;
+      }
+      expect(conflictError).toMatchObject({ code: "CONFLICT" });
+      for (const secret of secretKeys) {
+        expect(String((conflictError as Error).message).includes(secret)).toBe(false);
+      }
+      const resumed = controlLoopCommand(store, {
+        method: "resume",
+        loopId: "r2-loop",
+        expectedRevision: pausedRevision,
+      }, resumeKey);
+      expect(resumed).toMatchObject({ desired: "running" });
+      expect(controlLoopCommand(store, {
+        method: "resume",
+        loopId: "r2-loop",
+        expectedRevision: pausedRevision,
+      }, resumeKey)).toEqual(resumed);
+      const currentRevision = store.getLoop("r2-loop")!.revision;
+      const stopped = controlLoopCommand(store, {
+        method: "stop",
+        loopId: "r2-loop",
+        expectedRevision: currentRevision,
+        emergency: true,
+      }, stopKey);
+      expect(stopped).toMatchObject({ desired: "stopped", emergency: true });
+      expect(controlLoopCommand(store, {
+        method: "stop",
+        loopId: "r2-loop",
+        expectedRevision: currentRevision,
+        emergency: true,
+      }, stopKey)).toEqual(stopped);
+      for (const file of [fixture.home.dbPath, `${fixture.home.dbPath}-wal`]) {
+        if (!existsSync(file)) continue;
+        const bytes = readFileSync(file);
+        for (const secret of secretKeys) {
+          expect(bytes.includes(Buffer.from(secret, "utf8"))).toBe(false);
+        }
+      }
+    } finally {
+      store.close();
+    }
+
+    // A receipt written by the previous version (raw key, raw payload)
+    // replays its original result without running the transition again.
+    const legacyKey = "LegacyChaosOpaqueKey123456";
+    const canonical = JSON.stringify({
+      method: "loop.pause",
+      params: { expectedRevision: 1, loopId: "r2-loop" },
+    });
+    const payloadHash = createHash("sha256").update(canonical, "utf8").digest("hex");
+    const legacyResult = {
+      loopId: "r2-loop",
+      revision: 2,
+      desired: "pausing",
+      observed: "pausing",
+    };
+    const fixtureDb = new DatabaseSync(fixture.home.dbPath);
+    try {
+      fixtureDb.prepare(`
+        INSERT INTO receipts (
+          scope, key, payload_hash, payload_json, result_json, revision, last_sequence, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        "loop.mutation",
+        legacyKey,
+        payloadHash,
+        canonical,
+        JSON.stringify(legacyResult),
+        2,
+        0,
+        "2026-01-01T00:00:00.000Z",
+      );
+    } finally {
+      fixtureDb.close();
+    }
+    const reopened = openStore(fixture.home.home, { clock: () => new Date(0) });
+    try {
+      const beforeRevision = reopened.getLoop("r2-loop")!.revision;
+      expect(controlLoopCommand(reopened, {
+        method: "pause",
+        loopId: "r2-loop",
+        expectedRevision: 1,
+      }, legacyKey)).toEqual(legacyResult);
+      expect(reopened.getLoop("r2-loop")!.revision).toBe(beforeRevision);
+      expect(() => controlLoopCommand(reopened, {
+        method: "pause",
+        loopId: "r2-loop",
+        expectedRevision: 2,
+      }, legacyKey)).toThrow(expect.objectContaining({ code: "CONFLICT" }));
+    } finally {
+      reopened.close();
+    }
+    const verify = new DatabaseSync(fixture.home.dbPath);
+    try {
+      const rows = verify.prepare(
+        "SELECT key, payload_json FROM receipts WHERE scope = ?",
+      ).all("loop.mutation") as Array<Record<string, unknown>>;
+      const legacyRow = rows.find((row) => String(row.key) === legacyKey);
+      expect(legacyRow).toBeDefined();
+      const currentRows = rows.filter((row) => String(row.key) !== legacyKey);
+      expect(currentRows.length).toBeGreaterThan(0);
+      for (const row of currentRows) {
+        for (const secret of secretKeys) {
+          expect(JSON.stringify(row).includes(secret)).toBe(false);
+        }
+      }
+    } finally {
+      verify.close();
+    }
   }, 30_000);
 });
 

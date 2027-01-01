@@ -613,7 +613,20 @@ function stateExtras(state: GoalState): Record<string, unknown> {
   const extras: Record<string, unknown> = {};
   for (const key of GOAL_EXTRA_KEYS) {
     const value = state[key];
-    if (value !== undefined) extras[key] = value;
+    if (value === undefined) continue;
+    if (key === "confirmation" && isRecord(value)) {
+      // The mutation key may bear a secret and is never persisted in loop
+      // state metadata; actor and content digest retain the authorization.
+      const source = value as Record<string, unknown>;
+      const confirmation: Record<string, unknown> = {};
+      if (source.actor !== undefined) confirmation.actor = source.actor;
+      if (source.contentDigest !== undefined) {
+        confirmation.contentDigest = source.contentDigest;
+      }
+      extras[key] = confirmation;
+    } else {
+      extras[key] = value;
+    }
   }
   extras.fencedEffects = [...state.fencedEffects];
   return extras;
@@ -934,12 +947,14 @@ function startGoal(backend: AdmissionBackend, input: StartGoalInput): StartGoalR
   const initial = initialGoalState(loopId, contract);
   let transition;
   try {
+    // The caller mutation key is receipt identity only. It is deliberately
+    // not carried into goal state, metadata or event correlations, where
+    // it could persist as a secret-bearing correlation.
     transition = transitionGoal(initial, {
       type: "goal.confirm",
       actor: "user",
       expectedRevision: 0,
       confirmedDigest: record.confirmedDigest,
-      ...(key === undefined ? {} : { key }),
     } as GoalEvent);
   } catch {
     throw new StorageInputError("Invalid goal confirmation");
@@ -1007,7 +1022,7 @@ function startGoal(backend: AdmissionBackend, input: StartGoalInput): StartGoalR
   writeGoalStateExtras(backend, state);
   backend.emit({
     type: "goal.confirmed",
-    correlationId: key ?? loopId,
+    correlationId: loopId,
     causationId: loopId,
     data: {
       loopId,

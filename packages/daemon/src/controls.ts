@@ -89,6 +89,31 @@ function safeMessage(value: unknown, fallback: string, home?: string): string {
   return cleaned.length === 0 ? fallback : cleaned;
 }
 
+/**
+ * Defense in depth at the daemon boundary: a YAML source must not be
+ * combined with inline goal fields (or a plain source with raw content),
+ * even for direct callers that bypass wire-schema validation.
+ */
+function assertLoopSourceShape(source: unknown): void {
+  if (!isRecord(source)) return;
+  if (source.kind === "yaml") {
+    const mixed = Object.keys(source).some((field) => field !== "kind" && field !== "content");
+    if (mixed) {
+      throw new LoopControlError(
+        "INVALID_INPUT",
+        "INVALID_CONTRACT",
+        "Contract source must use either YAML or inline fields, not both",
+      );
+    }
+  } else if (source.kind === "plain" && Object.hasOwn(source, "content")) {
+    throw new LoopControlError(
+      "INVALID_INPUT",
+      "INVALID_CONTRACT",
+      "Contract source must use either YAML or inline fields, not both",
+    );
+  }
+}
+
 function failureMessage(reason: string, detail?: string): string {
   const base = `${reason}${detail === undefined || detail.length === 0 ? "" : `: ${detail}`}`;
   return safeMessage(base, reason);
@@ -201,6 +226,7 @@ export async function previewLoopCommand(
         "Daemon configuration binding is unavailable",
       );
     }
+    assertLoopSourceShape(params.source);
     const facts = await readWorkspaceFacts(params.projectPath);
     const preview = previewGoal(params, facts);
     const binding = computeLoopConfigBinding(home, preview.contract, daemonConfigDigest);
@@ -242,6 +268,7 @@ export async function startLoopCommand(
       created: false,
     };
   }
+  assertLoopSourceShape(params.source);
   if (typeof daemonConfigDigest !== "string" || !/^[0-9a-f]{64}$/.test(daemonConfigDigest)) {
     throw new LoopControlError(
       "INTERNAL",

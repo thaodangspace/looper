@@ -227,9 +227,11 @@ function shortToken(value: string, length = 12): string {
   return createHash("sha256").update(value, "utf8").digest("hex").slice(0, length);
 }
 
-function safeReason(value: unknown, fallback: string, maxBytes = 1024): string {
+function safeReason(value: unknown, fallback: string, maxBytes = 1024, home?: string): string {
   const raw = typeof value === "string" && value.trim().length > 0 ? value : fallback;
-  const redacted = redactBoundedText(redactText(raw), { maxBytes });
+  const redacted = home === undefined
+    ? redactBoundedText(redactText(raw), { maxBytes })
+    : redactWithWorkerSecrets(home, raw, { maxBytes });
   const cleaned = redacted.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
   return (cleaned.length === 0 ? fallback : cleaned).slice(0, maxBytes);
 }
@@ -999,6 +1001,7 @@ function checkpointHandoffInput(
 function loopStopMetadata(
   store: Store,
   loopId: string,
+  home?: string,
 ): { readonly emergency: boolean; readonly reason?: string } | null {
   const raw = store.getMetadata(loopStateMetadataKey(loopId));
   if (raw === undefined) return null;
@@ -1010,7 +1013,7 @@ function loopStopMetadata(
     return {
       emergency: stop.emergency,
       ...(typeof stop.reason === "string" && stop.reason.length > 0
-        ? { reason: safeReason(stop.reason, "stop requested") }
+        ? { reason: safeReason(stop.reason, "stop requested", 1024, home) }
         : {}),
     };
   } catch {
@@ -1108,7 +1111,7 @@ async function checkpointWorktreeMismatch(
   return null;
 }
 
-function configFailureMessage(error: unknown): string {
+function configFailureMessage(error: unknown, home?: string): string {
   if (error instanceof LoopSecretError) {
     return "SECRET_DETECTED: Contract contains credential-like content";
   }
@@ -1119,7 +1122,10 @@ function configFailureMessage(error: unknown): string {
     return `INVALID_MODEL: ${error.message}`;
   }
   if (error instanceof Error) {
-    return `Configuration unavailable: ${redactText(error.message)}`;
+    const detail = home === undefined
+      ? redactText(error.message)
+      : redactWithWorkerSecrets(home, error.message);
+    return `Configuration unavailable: ${detail}`;
   }
   return "Configuration unavailable";
 }
@@ -1205,7 +1211,7 @@ class RunnerImpl implements LoopRunner {
     if (this.stopping) return;
     const loop = this.store.getLoop(loopId);
     if (loop === undefined) return;
-    const stop = loopStopMetadata(this.store, loopId);
+    const stop = loopStopMetadata(this.store, loopId, this.home);
     if (loop.desired === "stopped" || loop.observed === "stopping") {
       if (stop?.emergency === true) {
         this.emergencyInterrupt(loopId);
@@ -1387,7 +1393,7 @@ class RunnerImpl implements LoopRunner {
   private async blockWorkspace(workspaceId: string, reason: string): Promise<void> {
     const workspace = this.store.getWorkspace(workspaceId);
     if (workspace === undefined || workspace.status === "blocked") return;
-    const cleaned = safeReason(reason, "Workspace blocked");
+    const cleaned = safeReason(reason, "Workspace blocked", 1024, this.home);
     try {
       this.store.applyOnce(
         "workspace",
@@ -1401,7 +1407,7 @@ class RunnerImpl implements LoopRunner {
   }
 
   private async blockLoop(loopId: string, reasonInput: string): Promise<void> {
-    const reason = safeReason(reasonInput, "Loop blocked");
+    const reason = safeReason(reasonInput, "Loop blocked", 1024, this.home);
     const loop = this.store.getLoop(loopId);
     if (loop === undefined || loop.observed === "completed" ||
         loop.observed === "stopped" || loop.observed === "blocked") {
@@ -1460,7 +1466,7 @@ class RunnerImpl implements LoopRunner {
   }
 
   private async blockConfigFailure(loopId: string, error: unknown): Promise<void> {
-    await this.blockLoop(loopId, configFailureMessage(error));
+    await this.blockLoop(loopId, configFailureMessage(error, this.home));
   }
 
   private async reconcilePendingWorkspaces(): Promise<void> {
@@ -1730,7 +1736,7 @@ class RunnerImpl implements LoopRunner {
   private async reconcileStop(loop: LoopRecord): Promise<void> {
     if (loop.observed === "stopped" || loop.desired === "completed") return;
     const loopId = loop.loopId;
-    const stop = loopStopMetadata(this.store, loopId);
+    const stop = loopStopMetadata(this.store, loopId, this.home);
     if (stop?.emergency === true) {
       await this.markOutboxKeyForLoop(loopId, "lease.revoke", "reconciled");
     }
@@ -2135,7 +2141,7 @@ class RunnerImpl implements LoopRunner {
         workerLeaseId,
         epoch,
         dispatchKey,
-        configFailureMessage(error),
+        configFailureMessage(error, this.home),
       );
       return "done";
     }
@@ -2436,7 +2442,7 @@ class RunnerImpl implements LoopRunner {
             type: "attempt.cancelled",
             correlationId: attemptId,
             causationId: loopId,
-            data: { loopId, attemptId, reason: safeReason(reason, "reservation cancelled") },
+            data: { loopId, attemptId, reason: safeReason(reason, "reservation cancelled", 1024, this.home) },
           });
           return result;
         },

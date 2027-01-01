@@ -932,4 +932,133 @@ describe("single-owner local daemon", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  test("R2: subscriptions redact secret-bearing correlations while preserving sequence and type", async () => {
+    const home = makeHarness().createHome();
+    const recognizable = "sk-subscriptionCanary1234567890";
+    const opaque = "OpaqueSubscriptionCanary918273645";
+    const workerDir = join(home.home, "worker", ".looper", "worker");
+    mkdirSync(workerDir, { recursive: true, mode: 0o700 });
+    const authPath = join(workerDir, "auth.json");
+    writeFileSync(authPath, JSON.stringify({
+      fixture: { type: "api_key", key: opaque },
+    }), { mode: 0o600 });
+    chmodSync(authPath, 0o600);
+    const store = openStore(home.home, { clock: deterministicClock() });
+    try {
+      store.applyOnce("test", "seed-r2-correlations", {}, (context) => {
+        context.emit({
+          type: "test.event",
+          correlationId: recognizable,
+          causationId: "cmd-scope",
+        });
+        context.emit({
+          type: "test.event",
+          correlationId: opaque,
+          causationId: recognizable,
+        });
+        return { ok: true };
+      });
+    } finally {
+      store.close();
+    }
+    const handle = trackHandle(await startDaemon(home.config));
+    const client = await createClient({
+      socketPath: home.socketPath,
+      installation: home.config.installation,
+      client: "test",
+    });
+    try {
+      const subscription = await client.subscribe(0);
+      const frames = [
+        await subscription.next({ deadlineMs: 5_000 }),
+        await subscription.next({ deadlineMs: 5_000 }),
+      ];
+      subscription.close();
+      expect(frames.map((frame) => frame.sequence)).toEqual([1, 2]);
+      expect(frames.map((frame) => frame.type)).toEqual(["test.event", "test.event"]);
+      const serialized = JSON.stringify(frames);
+      expect(serialized.includes(recognizable)).toBe(false);
+      expect(serialized.includes(opaque)).toBe(false);
+      expect(frames[0]!.correlationId).toBe("redacted");
+      expect(frames[0]!.causationId).toBe("cmd-scope");
+      expect(frames[1]!.correlationId).toBe("redacted");
+      expect(frames[1]!.causationId).toBe("redacted");
+    } finally {
+      await client.close();
+      await handle.close();
+    }
+  });
+
+  test("R2: daemon boundary rejects YAML sources mixed with inline fields", async () => {
+    const home = makeHarness().createHome();
+    const handle = trackHandle(await startDaemon(home.config));
+    const inlineCanary = "sk-mixedInlineCanary1234567890";
+    const mixedSource = {
+      kind: "yaml",
+      content: "goal: from yaml\n",
+      goal: inlineCanary,
+      model: { provider: "fixture", model: "fixture-model" },
+    };
+    const frames: readonly Record<string, unknown>[] = [
+      {
+        v: 1,
+        id: "loop-mixed-preview",
+        kind: "command",
+        method: "loop.preview",
+        params: { projectPath: "/tmp/mixed-project", source: mixedSource },
+      },
+      {
+        v: 1,
+        id: "loop-mixed-start",
+        kind: "command",
+        method: "loop.start",
+        key: "mixed-start-key",
+        params: {
+          projectPath: "/tmp/mixed-project",
+          source: mixedSource,
+          confirmedDigest: "0".repeat(64),
+          configDigest: "0".repeat(64),
+          confirm: true,
+        },
+      },
+    ];
+    for (const frame of frames) {
+      const client = await connect(home.socketPath);
+      const helloFrame: ClientFrame = {
+        v: 1,
+        id: client.nextId("hello"),
+        kind: "command",
+        method: "hello",
+        params: {
+          majors: [1],
+          client: "test",
+          installation: home.config.installation,
+          capabilities: ["loop"],
+        },
+      };
+      const hello = await client.request(helloFrame);
+      expect(hello.kind).toBe("result");
+      await client.writeRaw(`${JSON.stringify(frame)}\n`);
+      const response = await client.readFrame();
+      expect(response).toMatchObject({
+        kind: "error",
+        error: { code: "INVALID_INPUT", retryable: false },
+      });
+      expect(JSON.stringify(response).includes(inlineCanary)).toBe(false);
+      await client.waitForClose();
+    }
+    const typed = await createClient({
+      socketPath: home.socketPath,
+      installation: home.config.installation,
+      client: "test",
+    });
+    try {
+      expect(await typed.listLoops()).toEqual({ loops: [], lastSequence: 0, truncated: false });
+      expect((await typed.status()).revision).toBe(0);
+    } finally {
+      await typed.close();
+      await handle.close();
+    }
+  });
 });

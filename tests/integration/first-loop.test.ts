@@ -1,6 +1,6 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
-  chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
   rmSync, statSync, writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  ClientError, createClient, type LooperClient,
+  ClientError, createClient, type EventSubscription, type LooperClient,
 } from "@looper/client";
 import {
   DAEMON_ENTRY, createDaemonHarness, type DaemonHarness, type DaemonHome,
@@ -1834,6 +1834,223 @@ describe("first loop end to end", () => {
     expect(fixture.server.requests.filter((request) => !isReviewerRequest(request)).length)
       .toBeGreaterThanOrEqual(2);
     expect(fixture.server.requests.filter(isReviewerRequest)).toHaveLength(0);
+  }, 45_000);
+
+  test("A1.1/R2: mixed CLI sources create nothing and durable inputs exclude YAML comments and secret mutation keys", async () => {
+    const opaque = "OpaqueConfiguredCanary918273645";
+    const recognizable = "sk-recognizableCanary1234567890ABCDEF";
+    const canaries = [opaque, recognizable];
+    const fifoRoot = realpathSync.native(mkdtempSync(join(tmpdir(), "looper-r2-fifo-")));
+    const fifoPath = join(fifoRoot, "block.fifo");
+    const fifoCreated = spawnSync("mkfifo", [fifoPath], { encoding: "utf8" });
+    if (fifoCreated.status !== 0) throw new Error(`mkfifo failed: ${fifoCreated.stderr}`);
+    const fifoChild = spawn(process.execPath, ["-e", `
+      const fs = require("fs");
+      const fd = fs.openSync(${JSON.stringify(fifoPath)}, "w");
+      fs.writeFileSync(${JSON.stringify(join(fifoRoot, "opened"))}, String(fd));
+      setInterval(() => {}, 1000);
+    `], { stdio: "ignore" });
+    cliProcesses.push(fifoChild);
+    let workerRequests = 0;
+    const secondAttemptStarted = deferred<void>();
+    const fixture = await makeFixture({
+      handler: (request) => {
+        if (isReviewerRequest(request)) return approvedReviewerResponse(request, ["A1"]);
+        workerRequests += 1;
+        if (workerRequests === 1) return editCallResult("value.txt", "broken\n", "partial\n");
+        if (workerRequests === 2) return editCallResult(fifoPath, "blocked\n", "never\n");
+        secondAttemptStarted.resolve();
+        return { kind: "stall" };
+      },
+    });
+    const authPath = join(fixture.home.home, "worker", ".looper", "worker", "auth.json");
+    writeFileSync(authPath, JSON.stringify({
+      fixture: { type: "api_key", key: opaque },
+    }), { mode: 0o600 });
+    chmodSync(authPath, 0o600);
+    const commented = `${readFileSync(fixture.contractPath, "utf8")}# ${recognizable} ${opaque}\n`;
+    writeFileSync(fixture.contractPath, commented);
+    const daemonChild = spawnBuiltDaemon(fixture.home);
+    await waitForDaemon(fixture.home);
+    const client = await connectClient(fixture.home);
+    const source = { kind: "yaml" as const, content: commented };
+    const preview = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    });
+    const target = ["--instance", "test", "--home", fixture.home.home];
+    const mixedCases: readonly (readonly string[])[] = [
+      ["start", "inline goal", "--contract", fixture.contractPath, "--yes", "--json", ...target],
+      ["start", "--contract", fixture.contractPath, "--model", recognizable, "--yes", "--json", ...target],
+      ["start", "--contract", fixture.contractPath, "--check", 'unit=["true"]', "--yes", ...target],
+      ["start", "--review", "independent", "--contract", fixture.contractPath, "--yes", ...target],
+      ["start", "--policy", "local", "--contract", fixture.contractPath, "--yes", ...target],
+      ["start", "--contract", fixture.contractPath, "--max-attempts", "2", "--yes", ...target],
+    ];
+    for (const args of mixedCases) {
+      const result = await runCliProcess(fixture.home, args, fixture.repo.projectRoot);
+      expect(result.code, args.join(" ")).toBe(2);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("INVALID_ARGUMENT");
+      expect(result.stderr).toContain("Use either --contract or inline goal options");
+      for (const canary of canaries) {
+        expect(result.stderr.includes(canary)).toBe(false);
+      }
+    }
+    expect((await client.listLoops()).loops).toEqual([]);
+    const cliPreview = await runCliProcess(
+      fixture.home,
+      ["start", "--contract", fixture.contractPath, "--json", ...target],
+      fixture.repo.projectRoot,
+    );
+    expect(cliPreview.code).toBe(2);
+    expect(JSON.parse(cliPreview.stdout)).toMatchObject({
+      contentDigest: preview.contentDigest,
+      confirmationRequired: true,
+      executionStarted: false,
+    });
+    expect(cliPreview.stderr).toContain("CONFIRMATION_REQUIRED");
+    expect((await client.listLoops()).loops).toEqual([]);
+
+    const startKey = opaque;
+    const started = await client.startLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+      confirmedDigest: preview.contentDigest,
+      configDigest: preview.configDigest!,
+      confirm: true,
+    }, { key: startKey });
+    expect(await client.startLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+      confirmedDigest: preview.contentDigest,
+      configDigest: preview.configDigest!,
+      confirm: true,
+    }, { key: startKey })).toEqual(started);
+    const startConflict = await client.startLoop({
+      projectPath: fixture.repo.projectRoot,
+      source: { kind: "yaml", content: `${commented}\n` },
+      confirmedDigest: preview.contentDigest,
+      configDigest: preview.configDigest!,
+      confirm: true,
+    }, { key: startKey }).then(() => undefined, (caught: unknown) => caught);
+    expect(startConflict).toBeInstanceOf(ClientError);
+    expect(startConflict).toMatchObject({ code: "CONFLICT" });
+    for (const canary of canaries) {
+      expect(String((startConflict as ClientError).message).includes(canary)).toBe(false);
+    }
+
+    const fifoDeadline = Date.now() + 10_000;
+    while (!existsSync(join(fifoRoot, "opened"))) {
+      if (Date.now() > fifoDeadline) throw new Error("Worker did not reach the FIFO tool");
+      await new Promise<void>((resolve) => { setTimeout(resolve, 25); });
+    }
+    const active = await waitForLoop(
+      client,
+      started.loopId,
+      (value) => value.observed === "active" || value.observed === "blocked",
+    );
+    expect(active.observed).toBe("active");
+    const paused = await client.pauseLoop({
+      loopId: started.loopId,
+      expectedRevision: active.revision,
+    }, { key: recognizable });
+    expect(paused.desired).toBe("paused");
+    const pausedView = await waitForLoop(
+      client,
+      started.loopId,
+      (value) => value.observed === "paused" || value.observed === "blocked",
+    );
+    expect(pausedView.observed).toBe("paused");
+    if (fifoChild.exitCode === null && fifoChild.signalCode === null) fifoChild.kill("SIGKILL");
+    expect(await client.pauseLoop({
+      loopId: started.loopId,
+      expectedRevision: active.revision,
+    }, { key: recognizable })).toEqual(paused);
+
+    const resumeKey = `${opaque}Resume`;
+    const resumed = await client.resumeLoop({
+      loopId: started.loopId,
+      expectedRevision: pausedView.revision,
+    }, { key: resumeKey });
+    expect(resumed.desired).toBe("running");
+    await secondAttemptStarted.promise;
+    const resumedView = await waitForLoop(
+      client,
+      started.loopId,
+      (value) => value.observed === "active" || value.observed === "blocked",
+    );
+    expect(resumedView.observed).toBe("active");
+    expect(await client.resumeLoop({
+      loopId: started.loopId,
+      expectedRevision: pausedView.revision,
+    }, { key: resumeKey })).toEqual(resumed);
+    const resumeConflict = await client.resumeLoop({
+      loopId: started.loopId,
+      expectedRevision: Math.max(0, pausedView.revision - 1),
+    }, { key: resumeKey }).then(() => undefined, (caught: unknown) => caught);
+    expect(resumeConflict).toBeInstanceOf(ClientError);
+    expect(resumeConflict).toMatchObject({ code: "CONFLICT" });
+    for (const canary of [...canaries, resumeKey]) {
+      expect(String((resumeConflict as ClientError).message).includes(canary)).toBe(false);
+    }
+
+    const stopKey = `${recognizable}Stop`;
+    const stopped = await client.stopLoop({
+      loopId: started.loopId,
+      expectedRevision: resumedView.revision,
+      emergency: true,
+    }, { key: stopKey });
+    expect(await client.stopLoop({
+      loopId: started.loopId,
+      expectedRevision: resumedView.revision,
+      emergency: true,
+    }, { key: stopKey })).toEqual(stopped);
+    const stoppedView = await waitForLoop(
+      client,
+      started.loopId,
+      (value) => value.observed === "stopped",
+    );
+    const secretKeys = [...canaries, resumeKey, stopKey];
+    const inspected = await client.inspectLoop({ loopId: started.loopId });
+    const listed = await client.listLoops();
+    const logs = await client.readLoopLogs({ loopId: started.loopId, limit: 200 });
+    for (const text of [JSON.stringify(inspected), JSON.stringify(listed), JSON.stringify(logs)]) {
+      for (const secret of secretKeys) {
+        expect(text.includes(secret)).toBe(false);
+      }
+    }
+    expect(JSON.stringify(inspected)).not.toContain(commented);
+
+    const subscription: EventSubscription = await client.subscribe(0);
+    const frames: Awaited<ReturnType<EventSubscription["next"]>>[] = [];
+    while (frames.length < stoppedView.lastSequence) {
+      frames.push(await subscription.next({ deadlineMs: 5_000 }));
+    }
+    subscription.close();
+    expect(frames.map((frame) => frame.sequence)).toEqual(
+      Array.from({ length: stoppedView.lastSequence }, (_value, index) => index + 1),
+    );
+    const confirmed = frames.find((frame) => frame.type === "goal.confirmed");
+    expect(confirmed?.correlationId).toBe(started.loopId);
+    const framed = JSON.stringify(frames);
+    for (const secret of secretKeys) {
+      expect(framed.includes(secret)).toBe(false);
+    }
+
+    for (const file of [fixture.home.dbPath, `${fixture.home.dbPath}-wal`]) {
+      if (!existsSync(file)) continue;
+      const bytes = readFileSync(file);
+      for (const secret of secretKeys) {
+        expect(bytes.includes(Buffer.from(secret, "utf8"))).toBe(false);
+      }
+    }
+    await client.close().catch(() => undefined);
+    await stopChild(daemonChild);
+    const settled = readFileSync(fixture.home.dbPath);
+    for (const secret of secretKeys) {
+      expect(settled.includes(Buffer.from(secret, "utf8"))).toBe(false);
+    }
   }, 45_000);
 });
 

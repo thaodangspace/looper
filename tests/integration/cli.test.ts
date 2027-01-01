@@ -1672,3 +1672,53 @@ describe("typed client behavior", () => {
     }
   });
 });
+
+describe("CLI loop source authorization (R2)", () => {
+  test("rejects --contract mixed with inline sources before reading the file or contacting a daemon", async () => {
+    const home = makeHarness().createHome();
+    const missingContract = join(home.root, "missing-contract.yaml");
+    const modelCanary = "sk-cliMixedCanary1234567890";
+    const target = ["--instance", "test", "--home", home.home];
+    const mixedCases: readonly (readonly string[])[] = [
+      ["start", "inline goal", "--contract", missingContract, "--yes", "--json", ...target],
+      ["start", "--contract", missingContract, "--model", modelCanary, "--yes", "--json", ...target],
+      ["start", "--model", "fixture/model", "--contract", missingContract, "--yes", ...target],
+      ["start", "--provider", "fixture", "--contract", missingContract, "--yes", ...target],
+      ["start", "--check", 'unit=["true"]', "--contract", missingContract, "--yes", ...target],
+      ["start", "--acceptance", "A1=nope", "--contract", missingContract, "--yes", ...target],
+      ["start", "--review", "independent", "--contract", missingContract, "--yes", ...target],
+      ["start", "--policy", "local", "--contract", missingContract, "--yes", ...target],
+      ["start", "--limits", "{}", "--contract", missingContract, "--yes", ...target],
+      ["start", "--max-attempts", "2", "--contract", missingContract, "--yes", ...target],
+      ["start", "--max-cost-micros", "10", "--contract", missingContract, ...target],
+    ];
+    for (const args of mixedCases) {
+      const result = await runCliCommand(args, home);
+      expect(result.code, args.join(" ")).toBe(2);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("INVALID_ARGUMENT");
+      expect(result.stderr).toContain("Use either --contract or inline goal options");
+      // Rejection precedes contract-file reading and any daemon contact.
+      expect(result.stderr).not.toContain("Contract file is unavailable");
+      expect(result.stderr.includes(modelCanary)).toBe(false);
+    }
+
+    // Legitimate combinations pass the mixed-source gate and fail later
+    // (no daemon is running in this home), never as a usage rejection.
+    const plain = await runCliCommand(
+      ["start", "Fix the fixture", "--json", ...target],
+      home,
+    );
+    expect(plain.code).toBe(10);
+    expect(plain.stderr).not.toContain("Use either");
+    const contractOnly = await runCliCommand(
+      ["start", "--contract", missingContract, "--project", home.root, "--yes", "--json", ...target],
+      home,
+    );
+    expect(contractOnly.stderr).not.toContain("Use either");
+    expect(contractOnly.code).not.toBe(0);
+    const help = await runCliCommand(["start", "--contract", missingContract, "--help"], home);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("Loop commands");
+  });
+});

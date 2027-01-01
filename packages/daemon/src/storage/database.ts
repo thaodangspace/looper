@@ -22,7 +22,7 @@ import {
 } from "./outbox.js";
 import {
   assertId, assertMetadataKey, assertMetadataValue, canonicalJson, findReceiptRow,
-  hashCanonical, insertReceipt, StorageInputError,
+  hashCanonical, insertReceipt, safeReceiptPayloadJson, StorageInputError,
   type ApplyResult, type JsonValue, type ReceiptRecord,
 } from "./receipts.js";
 import {
@@ -537,14 +537,17 @@ class OpenedStore implements Store {
       db.exec("BEGIN IMMEDIATE");
       const existing = findReceiptRow(db, scope, key);
       if (existing) {
-        if (existing.payloadHash !== payloadHash || existing.payloadJson !== canonicalPayload) {
+        // Exact replay identity is the SHA-256 payload hash. Legacy rows
+        // store the raw canonical payload while new rows store only a
+        // hash placeholder, so payload_json itself is not compared.
+        if (existing.payloadHash !== payloadHash) {
           throw new StoreError("CONFLICT", "Mutation key was already used with a different payload");
         }
         const result = parseStoredResult(existing.resultJson) as T;
         db.exec("COMMIT");
         return {
           scope: existing.scope,
-          key: existing.key,
+          key,
           payloadHash: existing.payloadHash,
           result,
           revision: existing.revision,
@@ -816,7 +819,7 @@ class OpenedStore implements Store {
         scope,
         key,
         payloadHash,
-        payloadJson: canonicalPayload,
+        payloadJson: safeReceiptPayloadJson(payloadHash),
         resultJson,
         revision: newRevision,
         lastSequence: finalLastSequence,
@@ -928,7 +931,7 @@ class OpenedStore implements Store {
       if (!row) return undefined;
       return {
         scope: row.scope,
-        key: row.key,
+        key,
         payloadHash: row.payloadHash,
         result: parseStoredResult(row.resultJson) as T,
         revision: row.revision,

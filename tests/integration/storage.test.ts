@@ -1,4 +1,5 @@
-import { existsSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -598,5 +599,150 @@ describe("durable single-writer store", () => {
       expect(operation).toThrow(failure("STORE_CLOSED"));
     }
     expect(() => store.close()).not.toThrow();
+  });
+
+  test("R2: receipts store only hashed keys and payload hashes, never raw payloads", () => {
+    const home = makeHome();
+    const store = open(home, { clock: makeClock().clock });
+    const opaqueKey = "OpaqueReceiptKey918273645";
+    const yamlCanary = "sk-yamlCommentCanary1234567890";
+    const payload = {
+      method: "loop.start",
+      params: {
+        projectPath: "/tmp/project",
+        source: { content: `goal: x\n# ${yamlCanary}\n`, kind: "yaml" },
+      },
+    };
+    let transitions = 0;
+    const applied = store.applyOnce("loop.mutation", opaqueKey, payload, (ctx) => {
+      transitions += 1;
+      ctx.emit({ type: "test.receipt", correlationId: "cmd-safe" });
+      return { ok: true };
+    });
+    expect(applied).toMatchObject({ key: opaqueKey, replayed: false, result: { ok: true } });
+    expect(applied.payloadHash).toMatch(/^[0-9a-f]{64}$/);
+    const replay = store.applyOnce("loop.mutation", opaqueKey, payload, () => {
+      throw new Error("replayed transition must not run");
+    });
+    expect(replay).toMatchObject({ key: opaqueKey, replayed: true, result: { ok: true } });
+    expect(replay.payloadHash).toBe(applied.payloadHash);
+    expect(store.readReceipt("loop.mutation", opaqueKey)).toEqual({
+      scope: "loop.mutation",
+      key: opaqueKey,
+      payloadHash: applied.payloadHash,
+      result: { ok: true },
+      revision: applied.revision,
+      lastSequence: applied.lastSequence,
+      createdAt: applied.createdAt,
+    });
+    expect(() => store.applyOnce(
+      "loop.mutation",
+      opaqueKey,
+      { ...payload, extra: 1 },
+      () => { throw new Error("conflicting transition must not run"); },
+    )).toThrow(failure("CONFLICT"));
+    expect(transitions).toBe(1);
+
+    const raw = new DatabaseSync(home.dbPath);
+    try {
+      const rows = raw.prepare(
+        "SELECT key, payload_hash, payload_json FROM receipts WHERE scope = ?",
+      ).all("loop.mutation") as Array<Record<string, unknown>>;
+      expect(rows).toHaveLength(1);
+      const row = rows[0]!;
+      expect(String(row.key)).toMatch(/^h1-[0-9a-f]{64}$/);
+      expect(String(row.key).includes(opaqueKey)).toBe(false);
+      expect(String(row.payload_hash)).toBe(applied.payloadHash);
+      expect(String(row.payload_json).includes(yamlCanary)).toBe(false);
+      expect(String(row.payload_json).includes("goal: x")).toBe(false);
+    } finally {
+      raw.close();
+    }
+    for (const file of [home.dbPath, `${home.dbPath}-wal`]) {
+      if (!existsSync(file)) continue;
+      const bytes = readFileSync(file);
+      expect(bytes.includes(Buffer.from(opaqueKey, "utf8"))).toBe(false);
+      expect(bytes.includes(Buffer.from(yamlCanary, "utf8"))).toBe(false);
+    }
+    store.close();
+  });
+
+  test("R2: legacy raw receipts replay exactly, conflict on different payloads, and remain stored", () => {
+    const home = makeHome();
+    const clock = makeClock();
+    const seed = open(home, { clock: clock.clock });
+    seed.applyOnce("test", "seed", { n: 0 }, () => ({ seeded: true }));
+    seed.close();
+
+    // Simulate a receipt written by the previous version: raw caller key
+    // and raw canonical payload (including a YAML comment) in payload_json.
+    const legacyKey = "LegacyOpaqueReceiptKey564738";
+    const legacyCanary = "sk-legacyCommentCanary1234567890";
+    const content = `goal: legacy\n# ${legacyCanary}\n`;
+    const payload = { content, method: "loop.start" };
+    const canonical = JSON.stringify({ content, method: "loop.start" });
+    const payloadHash = createHash("sha256").update(canonical, "utf8").digest("hex");
+    const legacyResult = { loopId: "legacy-loop", ok: true };
+    const fixture = new DatabaseSync(home.dbPath);
+    try {
+      fixture.prepare(`
+        INSERT INTO receipts (
+          scope, key, payload_hash, payload_json, result_json, revision, last_sequence, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(
+        "loop.mutation",
+        legacyKey,
+        payloadHash,
+        canonical,
+        JSON.stringify(legacyResult),
+        1,
+        0,
+        "2026-01-01T00:00:00.000Z",
+      );
+    } finally {
+      fixture.close();
+    }
+
+    const store = open(home, { clock: clock.clock });
+    let transitions = 0;
+    const replay = store.applyOnce("loop.mutation", legacyKey, payload, () => {
+      transitions += 1;
+      throw new Error("replayed transition must not run");
+    });
+    expect(replay).toMatchObject({
+      key: legacyKey,
+      payloadHash,
+      replayed: true,
+      result: legacyResult,
+      revision: 1,
+    });
+    expect(store.readReceipt("loop.mutation", legacyKey)).toMatchObject({
+      key: legacyKey,
+      payloadHash,
+      result: legacyResult,
+    });
+    expect(() => store.applyOnce(
+      "loop.mutation",
+      legacyKey,
+      { ...payload, content: `${content}x` },
+      () => { transitions += 1; throw new Error("conflicting transition must not run"); },
+    )).toThrow(failure("CONFLICT"));
+    expect(transitions).toBe(0);
+    expect(store.health()).toMatchObject({ revision: 1, lastSequence: 0 });
+    store.close();
+
+    // The legacy row is neither rewritten nor discarded: its historical
+    // exposure remains in stored bytes until an operator remediates it.
+    const verify = new DatabaseSync(home.dbPath);
+    try {
+      const row = verify.prepare(
+        "SELECT key, payload_json FROM receipts WHERE scope = ?",
+      ).get("loop.mutation") as Record<string, unknown>;
+      expect(String(row.key)).toBe(legacyKey);
+      expect(String(row.payload_json).includes(legacyCanary)).toBe(true);
+    } finally {
+      verify.close();
+    }
+    expect(readFileSync(home.dbPath).includes(Buffer.from(legacyKey, "utf8"))).toBe(true);
   });
 });

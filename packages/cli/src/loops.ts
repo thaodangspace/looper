@@ -329,9 +329,30 @@ function readContractFile(fileInput: string): string {
   }
 }
 
+function assertContractSourceNotMixed(flags: LoopFlags): void {
+  if (flags.contract === undefined) return;
+  const hasInlineSource = flags.positionals.length > 0 ||
+    flags.acceptances.length > 0 ||
+    flags.checks.length > 0 ||
+    flags.review !== undefined ||
+    flags.policy !== undefined ||
+    flags.provider !== undefined ||
+    flags.model !== undefined ||
+    flags.modelSpec !== undefined ||
+    flags.limits !== undefined ||
+    flags.maxAttempts !== undefined ||
+    flags.maxIterations !== undefined ||
+    flags.maxToolCalls !== undefined ||
+    flags.maxDurationMs !== undefined ||
+    flags.maxCostMicros !== undefined;
+  if (hasInlineSource) {
+    throw new LoopArgumentError("Use either --contract or inline goal options");
+  }
+}
+
 function buildGoalSource(flags: LoopFlags): LoopGoalSource {
   if (flags.contract !== undefined) {
-    if (flags.positionals.length > 0) throw new LoopArgumentError("Use either a goal or --contract");
+    assertContractSourceNotMixed(flags);
     return { kind: "yaml", content: readContractFile(flags.contract) };
   }
   const goal = flags.positionals.join(" ").trim();
@@ -591,6 +612,16 @@ export async function runLoopsCommand(
   if (flags.help) {
     io.stdout.write(renderLoopsHelp());
     return CLI_EXIT_CODES.OK;
+  }
+  try {
+    assertContractSourceNotMixed(flags);
+  } catch (error) {
+    writeDiagnostic(
+      io.stderr,
+      "INVALID_ARGUMENT",
+      error instanceof Error ? error.message : "Invalid loop arguments",
+    );
+    return CLI_EXIT_CODES.USAGE;
   }
   let target: TargetLike;
   try {

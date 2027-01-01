@@ -150,6 +150,8 @@ The [review of `98dc09e`](../quality/m1-evidence.md#blocking-review-and-outstand
 
 ## Phase R1 — Bind effective provider selection
 
+Locked at: f57bb493a22ff94a027a21051e9421b349bcc76f — 2027-01-01
+
 Objective: prevent SDK catalog fallback or configuration drift from bypassing confirmation for either role (ONE1/3, A1.1). Read the pinned Pi 1.12.0 model configuration and runtime implementation, [worker runtime](../architecture/worker-runtime.md) and the review reproduction.
 
 Files: `P/protocol/src/worker.ts`, `P/daemon/src/{runner,context,verify}.ts`, `P/worker/src/{resources,pi-adapter}.ts`, `tests/unit/protocol.test.ts`, `tests/integration/{pi-adapter,first-loop}.test.ts`. If needed, add a pure shared wire schema/helper `P/protocol/src/worker-binding.ts` and export through the protocol barrel.

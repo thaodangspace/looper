@@ -136,16 +136,39 @@ export function hashCanonical(canonical: string): string {
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
-export function findReceiptRow(
+/**
+ * Storage key for a receipt row. The raw caller key is never persisted:
+ * it may itself bear a secret, so only a scope-bound SHA-256 digest is
+ * stored. Callers still see their original key through the Store API.
+ */
+export function receiptStorageKey(scope: string, key: string): string {
+  const digest = createHash("sha256")
+    .update(scope, "utf8")
+    .update("\0", "utf8")
+    .update(key, "utf8")
+    .digest("hex");
+  return `h1-${digest}`;
+}
+
+/**
+ * Safe payload_json placeholder for new receipts. The exact request
+ * identity is payload_hash (SHA-256 of the canonical payload); the raw
+ * payload itself, which may contain comments or credentials, is not stored.
+ */
+export function safeReceiptPayloadJson(payloadHash: string): string {
+  return canonicalJson({ version: 1, payloadHash });
+}
+
+function findReceiptRowByStoredKey(
   db: DatabaseSync,
   scope: string,
-  key: string,
+  storedKey: string,
 ): StoredReceiptRow | undefined {
   const row = db.prepare(`
     SELECT scope, key, payload_hash, payload_json, result_json, revision, last_sequence, created_at
     FROM receipts
     WHERE scope = ? AND key = ?
-  `).get(scope, key);
+  `).get(scope, storedKey);
   if (!row) return undefined;
   return {
     scope: String(row.scope),
@@ -159,6 +182,23 @@ export function findReceiptRow(
   };
 }
 
+/**
+ * Finds a receipt by its hashed storage key, falling back to a legacy row
+ * stored under the raw caller key by an earlier version. Legacy rows are
+ * read and replayed as-is; they are never rewritten or discarded here.
+ */
+export function findReceiptRow(
+  db: DatabaseSync,
+  scope: string,
+  key: string,
+): StoredReceiptRow | undefined {
+  const storageKey = receiptStorageKey(scope, key);
+  const hashed = findReceiptRowByStoredKey(db, scope, storageKey);
+  if (hashed !== undefined) return hashed;
+  if (storageKey !== key) return findReceiptRowByStoredKey(db, scope, key);
+  return undefined;
+}
+
 export function insertReceipt(
   db: DatabaseSync,
   row: StoredReceiptRow,
@@ -169,7 +209,7 @@ export function insertReceipt(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     row.scope,
-    row.key,
+    receiptStorageKey(row.scope, row.key),
     row.payloadHash,
     row.payloadJson,
     row.resultJson,
