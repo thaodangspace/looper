@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { phases } from '../scripts/plan/index.ts';
+import { text } from '../scripts/evidence/index.ts';
 import { openLedger } from '../scripts/ledger/index.ts';
 import { apply, type Entry, type Run } from '../scripts/core/index.ts';
 
@@ -23,6 +24,8 @@ Check the result.
 const check = (verdict = 'pass', result = verdict) => JSON.stringify({
   verdict, checks: [{ name: 'fixture', result }], summary: verdict === 'pass' ? 'Verified' : 'Fix the greeting',
 });
+const twoPhase = (first: string, second = '### Verification\nCheck the result.') =>
+  ['# Sample', '## Phase 1 \u2014 Add the greeting', first, '## Phase 2: Remove the draft', second].join('\n');
 
 function sandbox(t: TestContext) {
   const cwd = mkdtempSync(join(tmpdir(), 'looper-skill-'));
@@ -56,6 +59,84 @@ test('indexes headings and verification, not fenced examples, unordered or stale
   for (const invalid of ['# nothing', plan.replace('Phase 2', 'Phase 3'), plan.replace('### Verification', 'No gates'),
     plan + 'Locked at: abc', plan + '```', 'status: blocked-pending-review\n' + plan]) {
     assert.throws(() => phases(invalid));
+  }
+});
+
+test('accepts list, bold and code Verification fields with their line number', () => {
+  for (const form of ['Verification: run x', '### Verification', '- **Verification**: run x',
+    '- **Verification:** run x', '* Verification: run x', '  - **Verification**: run x', '`Verification:` run x']) {
+    assert.equal(phases(twoPhase(form))[0].verification, 3, form);
+  }
+});
+
+test('refuses phases without exactly one Verification field, naming the phase', () => {
+  assert.throws(() => phases(twoPhase('No gates')), /Phase 1 \u2014 Add the greeting.*Verification/);
+  assert.throws(() => phases(twoPhase('Verification: run x', 'No gates')), /Phase 2 \u2014 Remove the draft.*Verification/);
+  assert.throws(() => phases(twoPhase('Verification: run x\n### Verification\nCheck')), /Phase 1 \u2014 Add the greeting.*more than one Verification/);
+});
+
+test('refuses filled Locked at and inactive status forms, naming line and phase', () => {
+  const filled = [
+    'Locked at: abc1234 \u2014 2026-12-01',
+    '- Locked at: abc1234',
+    '* Locked at: abc1234',
+    '- **Locked at**: `abc1234` \u2014 2026-12-01',
+    '- **Locked at:** abc1234',
+    '**Locked at**: abc1234',
+    '**Locked at:** abc1234',
+    '  - **Locked at**: abc1234',
+    '    Locked at: abc1234',
+    '`Locked at: abc1234`',
+    '- **Locked at**: (abc1234 \u2014 2026-12-01)',
+  ];
+  for (const form of filled) {
+    assert.throws(() => phases(twoPhase(`${form}\nVerification: run x`)), /line 3 in Phase 1 \u2014 Add the greeting.*filled Locked at/, form);
+  }
+  for (const form of ['- **status**: draft', '**Status:** blocked', '* status: superseded']) {
+    assert.throws(() => phases(form + '\n' + twoPhase('Verification: run x')), /line 1 before Phase 1.*inactive status/, form);
+  }
+});
+
+test('accepts Locked at placeholders, fenced examples, and mid-sentence mentions', () => {
+  for (const form of ['Locked at:', '- **Locked at**: (filled in at lock time)',
+    '- **Locked at:** ()', '* Locked at: (to be filled in)', '- **Locked at**: (filled in at lock time).']) {
+    assert.equal(phases(twoPhase(`${form}\nVerification: run x`)).length, 2, form);
+  }
+  assert.equal(phases(twoPhase('```md\n- **Locked at**: abc1234\n```\nVerification: run x')).length, 2);
+  assert.equal(phases(twoPhase('This phase was locked at: abc1234 by the parent.\nVerification: run x')).length, 2);
+  assert.equal(phases(twoPhase('Locked at noon, the work began.\nVerification: run x')).length, 2);
+  assert.equal(phases('status: ready\n' + twoPhase('Verification: run x')).length, 2);
+});
+
+test('evidence filter accepts benign name:value prose and refuses secret-like values by named rule', () => {
+  for (const accepted of [
+    'Exports parseToken(token: string)',
+    'Design token: --color-warning',
+    'password: field is masked',
+    'token: authentication',
+    'api_key: none',
+  ]) assert.equal(text(accepted), accepted);
+
+  const random32 = 'Ab3d'.repeat(8); // 32-character mixed-class value
+  const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c';
+  const refused: [string, string, RegExp][] = [
+    [`token=${random32}`, random32, /rule: credential-pair/],
+    [`token: ${random32}`, random32, /rule: credential-pair/],
+    [`api_key: \"${random32}\"`, random32, /rule: credential-pair/],
+    ['password=canary', 'canary', /rule: credential-pair/],
+    [`session ${jwt}`, jwt, /rule: jwt/],
+    ['key sk-abcdefghijklmnop1', 'sk-abcdefghijklmnop1', /rule: known-key-prefix/],
+    ['-----BEGIN RSA PRIVATE KEY-----', 'BEGIN RSA', /rule: private-key/],
+    ['Authorization: Bearer abcdefghijklmnop', 'abcdefghijklmnop', /rule: bearer-token/],
+    ['<thinking>hidden</thinking>', 'hidden', /rule: private-reasoning/],
+  ];
+  for (const [input, secret, rule] of refused) {
+    assert.throws(() => text(input), (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, rule);
+      assert.ok(!error.message.includes(secret), error.message);
+      return true;
+    });
   }
 });
 

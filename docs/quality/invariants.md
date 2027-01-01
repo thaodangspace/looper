@@ -16,7 +16,7 @@ These are local workflow guarantees, not the old service's host-level promises. 
 | I10 | Do not continue when the user stops the parent. Abandonment records a decision, not process termination. |
 | I11 | Preserve plan identity, ordered phase receipts, branch and commit chain. Never infer success from session history. |
 | I12 | Tests use isolated disposable repositories, no live accounts or remote writes. |
-| I13 | Store only bounded, sanitized reports and metadata. The parent must withhold secrets and private reasoning. |
+| I13 | Store only bounded, sanitized reports and metadata. The parent must withhold secrets and private reasoning. The evidence filter refuses private-key blocks, known key prefixes, JWTs, bearer values and thinking blocks, and refuses a `password`/`api_key`/`token` pair only when `=` binds a nontrivial value or the value after `:` looks secret-like by length and character mix; type names such as `token: string`, CSS variables such as `--color-warning`, and ordinary dictionary-word prose pass. Refusals name the matched rule and never echo the matched value; this is not general secret detection. |
 | I14 | No script commits, pushes, deploys or promotes. A local commit requires an authorized parent. |
 | I15 | No idle execution or inference. A new command is required to advance. |
 | I16 | Drafts are editable before pinning only. The parent must distinguish spec approval, plan approval and execution/commit authority. Never infer approval from documents. |
