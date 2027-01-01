@@ -5,6 +5,10 @@ export {
   type ClientOptions,
   type EventSubscription,
   type LooperClient,
+  type LoopListParamsInput,
+  type LoopLogsParamsInput,
+  type LoopMutationOptions,
+  type LoopStopParamsInput,
   type SubscriptionOptions,
 } from "./client.js";
 export {

@@ -8,7 +8,7 @@ import { defaultInstallationId, installationSchema, MAX_FRAME_BYTES } from "@loo
 import { isAlias, isMap, isSeq, parseDocument, visit } from "yaml";
 import { z } from "zod";
 
-const MAX_CONFIG_BYTES = 64 * 1024;
+export const MAX_CONFIG_BYTES = 64 * 1024;
 const MAX_QUEUE_BYTES = 8 * MAX_FRAME_BYTES;
 const DEFAULT_STORAGE_BYTES = 20_000_000_000;
 const DEFAULT_FREE_BYTES = 10_000_000_000;
@@ -56,6 +56,82 @@ export class ConfigError extends Error {
   }
 }
 
+export interface BoundedYamlOptions {
+  readonly maxBytes: number;
+  readonly maxDepth: number;
+  readonly maxNodes: number;
+  readonly allowSequences: boolean;
+  readonly maxSequenceLength: number;
+  readonly maxMapEntries: number;
+}
+
+const CONFIG_YAML_OPTIONS: BoundedYamlOptions = {
+  maxBytes: MAX_CONFIG_BYTES,
+  maxDepth: 3,
+  maxNodes: Number.POSITIVE_INFINITY,
+  allowSequences: false,
+  maxSequenceLength: 0,
+  maxMapEntries: Number.POSITIVE_INFINITY,
+};
+
+export interface BoundedYamlDocument {
+  /** True only when the document has no content node at all (empty/comments). */
+  readonly empty: boolean;
+  readonly value: unknown;
+}
+
+/**
+ * Parses one bounded YAML 1.2 document without aliases, anchors, tags or
+ * leaked parser diagnostics. Callers decide whether sequences are allowed.
+ */
+export function parseBoundedYamlDocument(
+  text: string,
+  options: BoundedYamlOptions,
+): BoundedYamlDocument {
+  try {
+    if (typeof text !== "string" || Buffer.byteLength(text, "utf8") > options.maxBytes) {
+      throw new ConfigError("YAML input too large");
+    }
+    const doc = parseDocument(text, {
+      schema: "core", merge: false, resolveKnownTags: false, stringKeys: true,
+      prettyErrors: false,
+    });
+    if (doc.errors.length || doc.warnings.length || doc.directives.yaml.version !== "1.2") {
+      throw new ConfigError("Invalid YAML configuration");
+    }
+    let nodes = 0;
+    visit(doc, {
+      Node(_, node, parents) {
+        nodes += 1;
+        if (nodes > options.maxNodes) throw new ConfigError("Unsupported YAML construct");
+        if (isAlias(node) || node.tag || node.anchor) {
+          throw new ConfigError("Unsupported YAML construct");
+        }
+        if (isSeq(node)) {
+          if (!options.allowSequences || node.items.length > options.maxSequenceLength) {
+            throw new ConfigError("Unsupported YAML construct");
+          }
+        }
+        if (isMap(node)) {
+          if (parents.length > options.maxDepth || node.items.length > options.maxMapEntries) {
+            throw new ConfigError("Unsupported YAML construct");
+          }
+        }
+      },
+    });
+    if (doc.contents === null) return Object.freeze({ empty: true, value: undefined });
+    return Object.freeze({ empty: false, value: doc.toJS({ maxAliasCount: 0 }) });
+  } catch (error) {
+    if (error instanceof ConfigError) throw error;
+    throw new ConfigError("Invalid YAML configuration");
+  }
+}
+
+/** Convenience wrapper returning only the parsed value (undefined for empty docs). */
+export function parseBoundedYaml(text: string, options: BoundedYamlOptions): unknown {
+  return parseBoundedYamlDocument(text, options).value;
+}
+
 // Cap the read itself, including when the file changes after open.
 function readConfig(file: string): z.infer<typeof fileSchema> {
   let fd: number;
@@ -76,22 +152,8 @@ function readConfig(file: string): z.infer<typeof fileSchema> {
     }
     if (size > MAX_CONFIG_BYTES) throw new ConfigError("Configuration too large");
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, size));
-    const doc = parseDocument(text, {
-      schema: "core", merge: false, resolveKnownTags: false, stringKeys: true,
-      prettyErrors: false,
-    });
-    if (doc.errors.length || doc.warnings.length || doc.directives.yaml.version !== "1.2") {
-      throw new ConfigError("Invalid YAML configuration");
-    }
-    visit(doc, {
-      Node(_, node, parents) {
-        if (isAlias(node) || isSeq(node) || node.tag || node.anchor ||
-            (isMap(node) && parents.length > 3)) {
-          throw new ConfigError("Unsupported YAML construct");
-        }
-      },
-    });
-    return fileSchema.parse(doc.contents === null ? {} : doc.toJS({ maxAliasCount: 0 }));
+    const parsed = parseBoundedYamlDocument(text, CONFIG_YAML_OPTIONS);
+    return fileSchema.parse(parsed.empty ? {} : parsed.value);
   } finally {
     closeSync(fd);
   }

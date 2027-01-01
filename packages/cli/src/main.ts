@@ -32,6 +32,13 @@ export async function runCli(
     return CLI_EXIT_CODES.OK;
   }
   if (command === "daemon") return await runDaemonCommand(rest, io);
+  if (
+    command === "start" || command === "list" || command === "inspect" ||
+    command === "logs" || command === "pause" || command === "resume" || command === "stop"
+  ) {
+    const { runLoopsCommand } = await import("./loops.js");
+    return await runLoopsCommand([command, ...rest], io);
+  }
   writeDiagnostic(io.stderr, "INVALID_ARGUMENT", "Unknown command; run looper --help");
   return CLI_EXIT_CODES.USAGE;
 }

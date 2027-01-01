@@ -2,6 +2,11 @@ import { lstatSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, parse } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
+  createAdmissionOperations, createDomainReader,
+  type AdmissionBackend, type AdmissionOperations, type AdmissionReadBackend,
+  type DomainReader,
+} from "../admission.js";
+import {
   appendEvent, eventStats, normalizeEvent, selectEvents,
   type EventInput, type EventPage, type NormalizedEvent,
 } from "./events.js";
@@ -10,14 +15,53 @@ import {
   type Migration, type MigrationFaultInfo,
 } from "./migrations.js";
 import {
-  insertIntent, intentExists, normalizeIntent, selectOutbox,
-  type NormalizedIntent, type OutboxIntent, type OutboxIntentInput,
+  insertIntent, intentExists, normalizeIntent, selectOutbox, selectOutboxForLoop,
+  updateOutboxStatusRow,
+  type NormalizedIntent, type OutboxIntent, type OutboxIntentInput, type OutboxLoopPage,
+  type OutboxStatus,
 } from "./outbox.js";
 import {
   assertId, assertMetadataKey, assertMetadataValue, canonicalJson, findReceiptRow,
-  hashCanonical, insertReceipt, StorageInputError,
+  hashCanonical, insertReceipt, safeReceiptPayloadJson, StorageInputError,
   type ApplyResult, type JsonValue, type ReceiptRecord,
 } from "./receipts.js";
+import {
+  countAttemptsForTask, insertAttempt, insertContract, insertLoop, insertRun, insertTask,
+  listAttemptRows, listLoopRows, listLoopRowsAfter, listLoopRowsForWire, nextAttemptOrdinal,
+  selectAttempt, selectContract, selectLoop, selectLoopByContract, selectRun, selectTask,
+  selectTaskForLoop, updateLoopRow, updateRunStatus, updateTaskStatus,
+  type AttemptFilter, type AttemptRecord, type ContractRecord, type LoopRecord, type RunRecord,
+  type TaskRecord, type TaskStatus,
+} from "./loops.js";
+import {
+  insertLease, releaseLeaseRow, revokeLeaseRow, selectActiveLease, selectLease,
+  selectLeaseByAttempt, type LeaseRecord,
+} from "./leases.js";
+import {
+  aggregateLedgerTotals, countUncertainReceipts, insertReservation, insertUsageReceipt,
+  listReservationRows, listUsageReceiptRows, selectGlobalCaps, selectReservation,
+  selectReservationByAttempt, selectUsageReceipt, updateReservationRow, updateUsageReceiptRow,
+  writeGlobalCaps,
+  type LedgerFilter, type LedgerTotals, type ReservationFilter, type ReservationRecord,
+  type UsageReceiptFilter, type UsageReceiptRecord,
+} from "./ledger.js";
+import {
+  createCheckpointOperations, createCheckpointReader, insertCheckpointRow, insertWorkspaceRow,
+  listCheckpointRows, listWorkspaceRows, nextCheckpointOrdinalRow, selectActiveCheckpointRow,
+  selectCheckpointPointerRow, selectCheckpointRow, selectWorkspaceByBranchOrPath,
+  selectWorkspaceRow, updateWorkspaceStatusRow, upsertCheckpointPointerRow,
+  type CheckpointBackend, type CheckpointFilter, type CheckpointOperations,
+  type CheckpointPointer, type CheckpointReadBackend, type CheckpointReader,
+  type CheckpointRecord, type WorkspaceFilter, type WorkspaceRecord,
+} from "./operations.js";
+import {
+  createEvidenceOperations, createEvidenceReader, insertCommitRow, insertEvidenceRow,
+  listCommitRows, listEvidenceRows, selectCommitRow, selectEvidenceRow,
+  selectLatestWorkerAttempt, updateCommitRow,
+  type CommitOperationFilter, type CommitOperationRecord, type EvidenceBackend,
+  type EvidenceFilter, type EvidenceOperations, type EvidenceReadBackend, type EvidenceReader,
+  type EvidenceRecord,
+} from "./evidence.js";
 
 export const DEFAULT_READ_LIMIT = 100;
 export const MAX_READ_LIMIT = 500;
@@ -87,7 +131,8 @@ export interface StoreHealth {
   readonly busyTimeoutMs: number;
 }
 
-export interface TransitionContext {
+export interface TransitionContext
+  extends AdmissionOperations, CheckpointOperations, EvidenceOperations {
   readonly revision: number;
   readonly lastSequence: number;
   expectRevision(expected: number): void;
@@ -95,11 +140,12 @@ export interface TransitionContext {
   setMetadata(key: string, value: string): void;
   emit(event: EventInput): void;
   enqueue(intent: OutboxIntentInput): void;
+  setOutboxStatus(key: string, status: OutboxStatus): OutboxStatus;
 }
 
 export type Transition<T> = (context: TransitionContext) => T;
 
-export interface Store {
+export interface Store extends DomainReader, CheckpointReader, EvidenceReader {
   health(): StoreHealth;
   applyOnce<T>(
     scope: string,
@@ -110,6 +156,29 @@ export interface Store {
   readEvents(after?: number, limit?: number): EventPage;
   readReceipt<T = unknown>(scope: string, key: string): ReceiptRecord<T> | undefined;
   listOutbox(limit?: number): OutboxIntent[];
+  listOutboxForLoop(
+    loopId: string,
+    options?: {
+      readonly afterSequence?: number;
+      readonly limit?: number;
+      readonly includeReconciled?: boolean;
+    },
+  ): OutboxLoopPage;
+  listLoopsAfter(afterLoopId: string | undefined, limit?: number): readonly LoopRecord[];
+  listLoopsForWire(
+    projectId: string | undefined,
+    limit: number,
+  ): { readonly loops: readonly LoopRecord[]; readonly truncated: boolean };
+  listWorkspacesAfter(
+    afterWorkspaceId: string | undefined,
+    limit?: number,
+  ): readonly WorkspaceRecord[];
+  listWorkspacesForLoopAfter(
+    loopId: string,
+    afterWorkspaceId: string | undefined,
+    limit?: number,
+  ): readonly WorkspaceRecord[];
+  getLatestWorkspaceForLoop(loopId: string): WorkspaceRecord | undefined;
   getMetadata(key: string): string | undefined;
   close(): void;
 }
@@ -335,10 +404,79 @@ export function openStore(home: string, options: OpenStoreOptions): Store {
   }
 }
 
+function createCheckpointReadBackend(db: DatabaseSync): CheckpointReadBackend {
+  return {
+    workspaces: {
+      get: (workspaceId) => selectWorkspaceRow(db, workspaceId),
+      list: (filter, limit) => listWorkspaceRows(db, filter, limit),
+    },
+    checkpoints: {
+      get: (checkpointId) => selectCheckpointRow(db, checkpointId),
+      list: (filter, limit) => listCheckpointRows(db, filter, limit),
+      getPointer: (workspaceId) => selectCheckpointPointerRow(db, workspaceId),
+      getActive: (workspaceId) => selectActiveCheckpointRow(db, workspaceId),
+    },
+  };
+}
+
+function createEvidenceReadBackend(db: DatabaseSync): EvidenceReadBackend {
+  return {
+    evidence: {
+      get: (evidenceId) => selectEvidenceRow(db, evidenceId),
+      list: (filter, limit) => listEvidenceRows(db, filter, limit),
+    },
+    commits: {
+      get: (operationId) => selectCommitRow(db, operationId),
+      list: (filter, limit) => listCommitRows(db, filter, limit),
+    },
+    attempts: {
+      getLatestWorkerAttempt: (taskId) => selectLatestWorkerAttempt(db, taskId),
+    },
+  };
+}
+
+function createReadBackend(db: DatabaseSync): AdmissionReadBackend {
+  return {
+    loops: {
+      getLoop: (loopId) => selectLoop(db, loopId),
+      getLoopByContract: (projectId, contentDigest) =>
+        selectLoopByContract(db, projectId, contentDigest),
+      listLoops: (limit) => listLoopRows(db, limit),
+      getContract: (loopId, revision) => selectContract(db, loopId, revision),
+      getRun: (runId) => selectRun(db, runId),
+      getTask: (taskId) => selectTask(db, taskId),
+      getTaskForLoop: (loopId) => selectTaskForLoop(db, loopId),
+      getAttempt: (attemptId) => selectAttempt(db, attemptId),
+      listAttempts: (filter, limit) => listAttemptRows(db, filter, limit),
+      countAttemptsForTask: (taskId) => countAttemptsForTask(db, taskId),
+      nextAttemptOrdinal: (taskId) => nextAttemptOrdinal(db, taskId),
+    },
+    leases: {
+      get: (leaseId) => selectLease(db, leaseId),
+      getByAttempt: (attemptId) => selectLeaseByAttempt(db, attemptId),
+      getActive: () => selectActiveLease(db),
+    },
+    ledger: {
+      getReservation: (reservationId) => selectReservation(db, reservationId),
+      getReservationByAttempt: (attemptId) => selectReservationByAttempt(db, attemptId),
+      listReservations: (filter, limit) => listReservationRows(db, filter, limit),
+      getReceipt: (providerAttemptId) => selectUsageReceipt(db, providerAttemptId),
+      listReceipts: (filter, limit) => listUsageReceiptRows(db, filter, limit),
+      countUncertainReceipts: (reservationId) => countUncertainReceipts(db, reservationId),
+      totals: (filter) => aggregateLedgerTotals(db, filter),
+      getGlobalCaps: () => selectGlobalCaps(db),
+    },
+  };
+}
+
 class OpenedStore implements Store {
   private closed = false;
   private readonly beforeCommit?: (info: CommitFaultInfo) => void;
   private readonly afterCommit?: (info: CommitFaultInfo) => void;
+
+  private readonly reader: DomainReader;
+  private readonly checkpointReader: CheckpointReader;
+  private readonly evidenceReader: EvidenceReader;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -348,6 +486,9 @@ class OpenedStore implements Store {
   ) {
     this.beforeCommit = faults?.beforeCommit;
     this.afterCommit = faults?.afterCommit;
+    this.reader = createDomainReader(createReadBackend(db));
+    this.checkpointReader = createCheckpointReader(createCheckpointReadBackend(db));
+    this.evidenceReader = createEvidenceReader(createEvidenceReadBackend(db));
   }
 
   private ensureOpen(): void {
@@ -396,14 +537,17 @@ class OpenedStore implements Store {
       db.exec("BEGIN IMMEDIATE");
       const existing = findReceiptRow(db, scope, key);
       if (existing) {
-        if (existing.payloadHash !== payloadHash || existing.payloadJson !== canonicalPayload) {
+        // Exact replay identity is the SHA-256 payload hash. Legacy rows
+        // store the raw canonical payload while new rows store only a
+        // hash placeholder, so payload_json itself is not compared.
+        if (existing.payloadHash !== payloadHash) {
           throw new StoreError("CONFLICT", "Mutation key was already used with a different payload");
         }
         const result = parseStoredResult(existing.resultJson) as T;
         db.exec("COMMIT");
         return {
           scope: existing.scope,
-          key: existing.key,
+          key,
           payloadHash: existing.payloadHash,
           result,
           revision: existing.revision,
@@ -416,12 +560,150 @@ class OpenedStore implements Store {
       const previousLastSequence = readCounterMetadata(db, "last_sequence");
       const pendingEvents: NormalizedEvent[] = [];
       const pendingIntents: NormalizedIntent[] = [];
+      let cachedTimestamp: string | undefined;
+      const ensureTimestamp = (): string => {
+        if (cachedTimestamp === undefined) cachedTimestamp = readTimestamp(this.clock);
+        return cachedTimestamp;
+      };
       let active = true;
       const assertActive = (): void => {
         if (!active) {
           throw new StoreError("INVALID_INPUT", "Transition context is no longer active");
         }
       };
+      const emitEvent = (event: EventInput): void => {
+        assertActive();
+        if (pendingEvents.length >= MAX_EVENTS_PER_MUTATION) {
+          throw new StorageInputError("Too many events in mutation");
+        }
+        pendingEvents.push(normalizeEvent(event));
+      };
+      const enqueueIntent = (intent: OutboxIntentInput): void => {
+        assertActive();
+        if (pendingIntents.length >= MAX_INTENTS_PER_MUTATION) {
+          throw new StorageInputError("Too many outbox intents in mutation");
+        }
+        pendingIntents.push(normalizeIntent(intent));
+      };
+      const readBackend = createReadBackend(db);
+      const backend: AdmissionBackend = {
+        ...readBackend,
+        now: ensureTimestamp,
+        storeRevision: revision,
+        getMetadata: (metadataKey) => {
+          assertMetadataKey(metadataKey);
+          return readMetadataValue(db, metadataKey);
+        },
+        setMetadata: (metadataKey, value) => {
+          assertMetadataKey(metadataKey);
+          assertMetadataValue(value);
+          writeMetadataValue(db, metadataKey, value);
+        },
+        loops: {
+          ...readBackend.loops,
+          insertLoop: (record) => insertLoop(db, record),
+          updateLoop: (record) => updateLoopRow(db, record),
+          insertContract: (record) => insertContract(db, record),
+          insertRun: (record) => insertRun(db, record),
+          insertTask: (record) => insertTask(db, record),
+          updateTaskStatus: (taskId, status, updatedAt) => {
+            updateTaskStatus(db, taskId, status, updatedAt);
+          },
+          updateRunStatus: (runId, status, updatedAt) => {
+            updateRunStatus(db, runId, status, updatedAt);
+          },
+          insertAttempt: (record) => insertAttempt(db, record),
+          nextAttemptOrdinal: (taskId) => nextAttemptOrdinal(db, taskId),
+          countAttemptsForTask: (taskId) => countAttemptsForTask(db, taskId),
+        },
+        leases: {
+          ...readBackend.leases,
+          insert: (record) => insertLease(db, record),
+          release: (leaseId, releasedAt) => releaseLeaseRow(db, leaseId, releasedAt),
+          revoke: (leaseId, revokedAt) => revokeLeaseRow(db, leaseId, revokedAt),
+        },
+        ledger: {
+          ...readBackend.ledger,
+          insertReservation: (record) => insertReservation(db, record),
+          updateReservation: (record) => updateReservationRow(db, record),
+          insertReceipt: (record) => insertUsageReceipt(db, record),
+          updateReceipt: (record) => updateUsageReceiptRow(db, record),
+          setGlobalCaps: (caps, updatedAt) => writeGlobalCaps(db, caps, updatedAt),
+        },
+        emit: emitEvent,
+        enqueue: enqueueIntent,
+      };
+      const operations = createAdmissionOperations(backend);
+      const checkpointReadBackend = createCheckpointReadBackend(db);
+      const checkpointBackend: CheckpointBackend = {
+        storeRevision: revision,
+        now: ensureTimestamp,
+        workspaces: {
+          ...checkpointReadBackend.workspaces,
+          findByBranchOrPath: (branchRef, worktreePath) =>
+            selectWorkspaceByBranchOrPath(db, branchRef, worktreePath),
+          insert: (record) => insertWorkspaceRow(db, record),
+          updateStatus: (workspaceId, status, blockedReason, updatedAt) => {
+            updateWorkspaceStatusRow(db, workspaceId, status, blockedReason, updatedAt);
+          },
+        },
+        checkpoints: {
+          ...checkpointReadBackend.checkpoints,
+          nextOrdinal: (workspaceId) => nextCheckpointOrdinalRow(db, workspaceId),
+          insert: (record) => insertCheckpointRow(db, record),
+          setPointer: (workspaceId, checkpointId, updatedAt) => {
+            upsertCheckpointPointerRow(db, workspaceId, checkpointId, updatedAt);
+          },
+        },
+        loops: {
+          getLoop: readBackend.loops.getLoop,
+          getRun: readBackend.loops.getRun,
+          getTask: readBackend.loops.getTask,
+          getAttempt: readBackend.loops.getAttempt,
+          updateTaskStatus: (taskId, status, updatedAt) => {
+            updateTaskStatus(db, taskId, status, updatedAt);
+          },
+        },
+        leases: {
+          get: readBackend.leases.get,
+          getByAttempt: readBackend.leases.getByAttempt,
+        },
+        emit: emitEvent,
+      };
+      const checkpointOperations = createCheckpointOperations(
+        checkpointBackend,
+        operations.settleUsage,
+      );
+      const guard = <A extends readonly unknown[], R>(
+        operation: (...args: A) => R,
+      ): ((...args: A) => R) => (...args: A): R => {
+        assertActive();
+        return operation(...args);
+      };
+      const evidenceReadBackend = createEvidenceReadBackend(db);
+      const evidenceBackend: EvidenceBackend = {
+        ...evidenceReadBackend,
+        now: ensureTimestamp,
+        evidence: {
+          ...evidenceReadBackend.evidence,
+          insert: (record) => insertEvidenceRow(db, record),
+        },
+        commits: {
+          ...evidenceReadBackend.commits,
+          insert: (record) => insertCommitRow(db, record),
+          update: (record) => updateCommitRow(db, record),
+        },
+        workspaces: checkpointReadBackend.workspaces,
+        loops: {
+          getLoop: readBackend.loops.getLoop,
+          getContract: readBackend.loops.getContract,
+          getRun: readBackend.loops.getRun,
+          getTask: readBackend.loops.getTask,
+          getAttempt: readBackend.loops.getAttempt,
+        },
+        emit: emitEvent,
+      };
+      const evidenceOperations = createEvidenceOperations(evidenceBackend);
       const context: TransitionContext = {
         revision,
         lastSequence: previousLastSequence,
@@ -443,19 +725,56 @@ class OpenedStore implements Store {
           assertMetadataValue(value);
           writeMetadataValue(db, metadataKey, value);
         },
-        emit(event: EventInput): void {
+        emit: emitEvent,
+        enqueue: enqueueIntent,
+        startGoal: guard(operations.startGoal),
+        reserveAttempt: guard(operations.reserveAttempt),
+        settleUsage: guard(operations.settleUsage),
+        releaseLease: guard(operations.releaseLease),
+        getLoop: guard(operations.getLoop),
+        getLoopByContract: guard(operations.getLoopByContract),
+        listLoops: guard(operations.listLoops),
+        getContract: guard(operations.getContract),
+        getRun: guard(operations.getRun),
+        getTask: guard(operations.getTask),
+        getTaskForLoop: guard(operations.getTaskForLoop),
+        getAttempt: guard(operations.getAttempt),
+        listAttempts: guard(operations.listAttempts),
+        countAttemptsForTask: guard(operations.countAttemptsForTask),
+        nextAttemptOrdinal: guard(operations.nextAttemptOrdinal),
+        getLease: guard(operations.getLease),
+        getLeaseForAttempt: guard(operations.getLeaseForAttempt),
+        getActiveLease: guard(operations.getActiveLease),
+        getReservation: guard(operations.getReservation),
+        listReservations: guard(operations.listReservations),
+        getUsageReceipt: guard(operations.getUsageReceipt),
+        listUsageReceipts: guard(operations.listUsageReceipts),
+        getLedgerTotals: guard(operations.getLedgerTotals),
+        getGlobalCaps: guard(operations.getGlobalCaps),
+        beginWorkspaceSetup: guard(checkpointOperations.beginWorkspaceSetup),
+        markWorkspaceReady: guard(checkpointOperations.markWorkspaceReady),
+        markWorkspaceBlocked: guard(checkpointOperations.markWorkspaceBlocked),
+        commitCheckpoint: guard(checkpointOperations.commitCheckpoint),
+        getWorkspace: guard(checkpointOperations.getWorkspace),
+        listWorkspaces: guard(checkpointOperations.listWorkspaces),
+        getCheckpoint: guard(checkpointOperations.getCheckpoint),
+        listCheckpoints: guard(checkpointOperations.listCheckpoints),
+        getCheckpointPointer: guard(checkpointOperations.getCheckpointPointer),
+        getActiveCheckpoint: guard(checkpointOperations.getActiveCheckpoint),
+        recordEvidence: guard(evidenceOperations.recordEvidence),
+        journalCommit: guard(evidenceOperations.journalCommit),
+        completeCommit: guard(evidenceOperations.completeCommit),
+        getEvidence: guard(evidenceOperations.getEvidence),
+        listEvidence: guard(evidenceOperations.listEvidence),
+        getCommitOperation: guard(evidenceOperations.getCommitOperation),
+        listCommitOperations: guard(evidenceOperations.listCommitOperations),
+        getLatestWorkerAttempt: guard(evidenceOperations.getLatestWorkerAttempt),
+        transitionLoop: guard(operations.transitionLoop),
+        markLoopInterrupted: guard(operations.markLoopInterrupted),
+        revokeActiveLease: guard(operations.revokeActiveLease),
+        setOutboxStatus(key: string, status: OutboxStatus): OutboxStatus {
           assertActive();
-          if (pendingEvents.length >= MAX_EVENTS_PER_MUTATION) {
-            throw new StorageInputError("Too many events in mutation");
-          }
-          pendingEvents.push(normalizeEvent(event));
-        },
-        enqueue(intent: OutboxIntentInput): void {
-          assertActive();
-          if (pendingIntents.length >= MAX_INTENTS_PER_MUTATION) {
-            throw new StorageInputError("Too many outbox intents in mutation");
-          }
-          pendingIntents.push(normalizeIntent(intent));
+          return updateOutboxStatusRow(db, key, status);
         },
       };
       let result: T;
@@ -474,7 +793,7 @@ class OpenedStore implements Store {
         throw new StorageInputError("Transition must be synchronous");
       }
       const resultJson = canonicalJson(result);
-      const timestamp = readTimestamp(this.clock);
+      const timestamp = ensureTimestamp();
       const sequences: number[] = [];
       for (const event of pendingEvents) {
         sequences.push(appendEvent(db, event, timestamp));
@@ -500,7 +819,7 @@ class OpenedStore implements Store {
         scope,
         key,
         payloadHash,
-        payloadJson: canonicalPayload,
+        payloadJson: safeReceiptPayloadJson(payloadHash),
         resultJson,
         revision: newRevision,
         lastSequence: finalLastSequence,
@@ -612,7 +931,7 @@ class OpenedStore implements Store {
       if (!row) return undefined;
       return {
         scope: row.scope,
-        key: row.key,
+        key,
         payloadHash: row.payloadHash,
         result: parseStoredResult(row.resultJson) as T,
         revision: row.revision,
@@ -639,11 +958,441 @@ class OpenedStore implements Store {
     }
   }
 
+  listOutboxForLoop(
+    loopId: string,
+    options: {
+      readonly afterSequence?: number;
+      readonly limit?: number;
+      readonly includeReconciled?: boolean;
+    } = {},
+  ): OutboxLoopPage {
+    this.ensureOpen();
+    try {
+      return selectOutboxForLoop(this.db, loopId, options);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
   getMetadata(key: string): string | undefined {
     this.ensureOpen();
     try {
       assertMetadataKey(key);
       return readMetadataValue(this.db, key);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLoop(loopId: string): LoopRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getLoop(loopId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLoopByContract(projectId: string, contentDigest: string): LoopRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getLoopByContract(projectId, contentDigest);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listLoops(limit = DEFAULT_READ_LIMIT): readonly LoopRecord[] {
+    this.ensureOpen();
+    try {
+      return this.reader.listLoops(limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listLoopsAfter(
+    afterLoopId: string | undefined,
+    limit = 100,
+  ): readonly LoopRecord[] {
+    this.ensureOpen();
+    try {
+      return listLoopRowsAfter(this.db, afterLoopId, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listLoopsForWire(
+    projectId: string | undefined,
+    limit: number,
+  ): { readonly loops: readonly LoopRecord[]; readonly truncated: boolean } {
+    this.ensureOpen();
+    try {
+      if (typeof limit !== "number" || !Number.isSafeInteger(limit) ||
+          limit < 1 || limit > MAX_READ_LIMIT - 1) {
+        throw new StorageInputError("Invalid loop list limit");
+      }
+      const rows = listLoopRowsForWire(this.db, projectId, limit + 1);
+      const truncated = rows.length > limit;
+      return {
+        loops: truncated ? rows.slice(0, limit) : rows,
+        truncated,
+      };
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getContract(loopId: string, revision?: number): ContractRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getContract(loopId, revision);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getRun(runId: string): RunRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getRun(runId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getTask(taskId: string): TaskRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getTask(taskId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getTaskForLoop(loopId: string): TaskRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getTaskForLoop(loopId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getAttempt(attemptId: string): AttemptRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getAttempt(attemptId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listAttempts(
+    filter: AttemptFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly AttemptRecord[] {
+    this.ensureOpen();
+    try {
+      return this.reader.listAttempts(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  countAttemptsForTask(taskId: string): number {
+    this.ensureOpen();
+    try {
+      return this.reader.countAttemptsForTask(taskId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  nextAttemptOrdinal(taskId: string): number {
+    this.ensureOpen();
+    try {
+      return this.reader.nextAttemptOrdinal(taskId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLease(leaseId: string): LeaseRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getLease(leaseId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLeaseForAttempt(attemptId: string): LeaseRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getLeaseForAttempt(attemptId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getActiveLease(): LeaseRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getActiveLease();
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getReservation(reservationId: string): ReservationRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getReservation(reservationId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listReservations(
+    filter: ReservationFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly ReservationRecord[] {
+    this.ensureOpen();
+    try {
+      return this.reader.listReservations(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getUsageReceipt(providerAttemptId: string): UsageReceiptRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.reader.getUsageReceipt(providerAttemptId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listUsageReceipts(
+    filter: UsageReceiptFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly UsageReceiptRecord[] {
+    this.ensureOpen();
+    try {
+      return this.reader.listUsageReceipts(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLedgerTotals(filter: LedgerFilter = {}): LedgerTotals {
+    this.ensureOpen();
+    try {
+      return this.reader.getLedgerTotals(filter);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getGlobalCaps(): ReturnType<DomainReader["getGlobalCaps"]> {
+    this.ensureOpen();
+    try {
+      return this.reader.getGlobalCaps();
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getWorkspace(workspaceId: string): WorkspaceRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.getWorkspace(workspaceId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listWorkspaces(
+    filter: WorkspaceFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly WorkspaceRecord[] {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.listWorkspaces(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  private workspacePage(
+    sql: string,
+    params: readonly (string | number)[],
+    limit: number,
+  ): readonly WorkspaceRecord[] {
+    if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      throw new StorageInputError("Invalid workspace page limit");
+    }
+    const rows = this.db.prepare(sql).all(...params, limit);
+    const result: WorkspaceRecord[] = [];
+    for (const row of rows) {
+      const workspaceId = String(row.workspace_id);
+      const record = selectWorkspaceRow(this.db, workspaceId);
+      if (record === undefined) throw new Error("Workspace row disappeared");
+      result.push(record);
+    }
+    return result;
+  }
+
+  listWorkspacesAfter(
+    afterWorkspaceId: string | undefined,
+    limit = 100,
+  ): readonly WorkspaceRecord[] {
+    this.ensureOpen();
+    try {
+      if (afterWorkspaceId !== undefined) assertId(afterWorkspaceId, "workspace id cursor");
+      return afterWorkspaceId === undefined
+        ? this.workspacePage(
+          "SELECT workspace_id FROM workspaces ORDER BY workspace_id ASC LIMIT ?",
+          [],
+          limit,
+        )
+        : this.workspacePage(
+          "SELECT workspace_id FROM workspaces WHERE workspace_id > ? ORDER BY workspace_id ASC LIMIT ?",
+          [afterWorkspaceId],
+          limit,
+        );
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listWorkspacesForLoopAfter(
+    loopId: string,
+    afterWorkspaceId: string | undefined,
+    limit = 100,
+  ): readonly WorkspaceRecord[] {
+    this.ensureOpen();
+    try {
+      assertId(loopId, "loop id");
+      if (afterWorkspaceId !== undefined) assertId(afterWorkspaceId, "workspace id cursor");
+      return afterWorkspaceId === undefined
+        ? this.workspacePage(
+          "SELECT workspace_id FROM workspaces WHERE loop_id = ? ORDER BY workspace_id ASC LIMIT ?",
+          [loopId],
+          limit,
+        )
+        : this.workspacePage(
+          "SELECT workspace_id FROM workspaces WHERE loop_id = ? AND workspace_id > ? ORDER BY workspace_id ASC LIMIT ?",
+          [loopId, afterWorkspaceId],
+          limit,
+        );
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLatestWorkspaceForLoop(loopId: string): WorkspaceRecord | undefined {
+    this.ensureOpen();
+    try {
+      assertId(loopId, "loop id");
+      const row = this.db.prepare(`
+        SELECT workspace_id FROM workspaces WHERE loop_id = ?
+        ORDER BY created_at DESC, workspace_id DESC LIMIT 1
+      `).get(loopId);
+      return row === undefined ? undefined : selectWorkspaceRow(this.db, String(row.workspace_id));
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getCheckpoint(checkpointId: string): CheckpointRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.getCheckpoint(checkpointId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listCheckpoints(
+    filter: CheckpointFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly CheckpointRecord[] {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.listCheckpoints(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getCheckpointPointer(workspaceId: string): CheckpointPointer | undefined {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.getCheckpointPointer(workspaceId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getActiveCheckpoint(workspaceId: string): CheckpointRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.checkpointReader.getActiveCheckpoint(workspaceId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getEvidence(evidenceId: string): EvidenceRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.getEvidence(evidenceId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listEvidence(
+    filter: EvidenceFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly EvidenceRecord[] {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.listEvidence(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getCommitOperation(operationId: string): CommitOperationRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.getCommitOperation(operationId);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  listCommitOperations(
+    filter: CommitOperationFilter = {},
+    limit = DEFAULT_READ_LIMIT,
+  ): readonly CommitOperationRecord[] {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.listCommitOperations(filter, limit);
+    } catch (error) {
+      throw mapError(error);
+    }
+  }
+
+  getLatestWorkerAttempt(taskId: string): AttemptRecord | undefined {
+    this.ensureOpen();
+    try {
+      return this.evidenceReader.getLatestWorkerAttempt(taskId);
     } catch (error) {
       throw mapError(error);
     }

@@ -4,13 +4,13 @@ import {
   realpathSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import net, { type Socket } from "node:net";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ClientError, createClient, type EventSubscription, type LooperClient,
 } from "@looper/client";
 import {
-  DAEMON_VERSION, openStore, startDaemon, type DaemonHandle,
+  DAEMON_VERSION, openStore, startDaemon, STORE_SCHEMA_VERSION, type DaemonHandle,
 } from "@looper/daemon";
 import {
   FrameReader, defaultInstallationId, encodeFrame,
@@ -379,7 +379,7 @@ function fakeStatus(home: DaemonHome): DaemonStatus {
     version: DAEMON_VERSION,
     installation: config.installation,
     home: config.home,
-    schemaVersion: 1,
+    schemaVersion: STORE_SCHEMA_VERSION,
     recoveryStage: "ready",
     ready: true,
     revision: 1,
@@ -546,6 +546,7 @@ describe("build manifest and launcher", () => {
       entries: {
         cli: { name: "@looper/cli", version: root.version, path: "main.js" },
         daemon: { name: "@looper/daemon", version: root.version, path: "../../daemon/dist/main.js" },
+        worker: { name: "@looper/worker", version: root.version, path: "../../worker/dist/main.js" },
       },
     });
     const cliPackage = JSON.parse(
@@ -555,10 +556,16 @@ describe("build manifest and launcher", () => {
     expect(lstatSync(CLI_ENTRY).mode & 0o111).not.toBe(0);
     expect(lstatSync(cliBin).isSymbolicLink()).toBe(true);
     const entry = manifest as {
-      entries: { daemon: { path: string } };
+      entries: { daemon: { path: string }; worker: { path: string } };
     };
     expect(realpathSync.native(resolve(dirname(MANIFEST_PATH), entry.entries.daemon.path)))
       .toBe(realpathSync.native(DAEMON_ENTRY));
+    const workerEntry = relative(
+      dirname(MANIFEST_PATH),
+      join(ROOT, "packages", "worker", "dist", "main.js"),
+    ).split("\\").join("/");
+    expect(entry.entries.worker.path).toBe(workerEntry);
+    expect(lstatSync(join(ROOT, "packages", "worker", "dist", "main.js")).isFile()).toBe(true);
 
     const home = makeHarness().createHome();
     const help = await runCliCommand(["--help"], home);
@@ -658,6 +665,188 @@ describe("build manifest and launcher", () => {
     });
     expect(existsSync(otherMarker)).toBe(false);
   });
+
+  test("accepts the additive worker entry and rejects mismatched, redirected or unsafe entries", async () => {
+    const fixture = makeTempDir("lo-fixture-w-");
+    const packages = join(fixture, "packages");
+    const cliDir = join(packages, "cli");
+    const cliDist = join(cliDir, "dist");
+    const daemonDir = join(packages, "daemon");
+    const daemonDist = join(daemonDir, "dist");
+    const workerDir = join(packages, "worker");
+    const workerDist = join(workerDir, "dist");
+    for (const dir of [cliDist, daemonDist, workerDist]) mkdirSync(dir, { recursive: true });
+    for (const file of ["main.js", "daemon.js", "output.js"]) {
+      copyFileSync(join(ROOT, "packages", "cli", "dist", file), join(cliDist, file));
+    }
+    chmodSync(join(cliDist, "main.js"), 0o755);
+    symlinkSync(
+      join(ROOT, "packages", "cli", "node_modules"),
+      join(cliDir, "node_modules"),
+      "dir",
+    );
+    const writeJson = (file: string, value: unknown): void => {
+      writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o644 });
+    };
+    writeJson(join(cliDir, "package.json"), {
+      name: "@looper/cli", version: "0.0.0", private: true, type: "module",
+    });
+    writeJson(join(daemonDir, "package.json"), {
+      name: "@looper/daemon", version: "0.0.0", private: true, type: "module",
+    });
+    writeJson(join(workerDir, "package.json"), {
+      name: "@looper/worker", version: "0.0.0", private: true, type: "module",
+    });
+    const marker = join(fixture, "daemon-ran");
+    writeFileSync(
+      join(daemonDist, "main.js"),
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\n`,
+      { mode: 0o644 },
+    );
+    const workerEntry = join(workerDist, "main.js");
+    writeFileSync(workerEntry, "export {};\n", { mode: 0o644 });
+    const manifestPath = join(cliDist, "build-manifest.json");
+    const legacyManifest = {
+      manifestVersion: 1,
+      version: "0.0.0",
+      entries: {
+        cli: { name: "@looper/cli", version: "0.0.0", path: "main.js" },
+        daemon: { name: "@looper/daemon", version: "0.0.0", path: "../../daemon/dist/main.js" },
+      },
+    };
+    const fullManifest = {
+      manifestVersion: 1,
+      version: "0.0.0",
+      entries: {
+        ...legacyManifest.entries,
+        worker: { name: "@looper/worker", version: "0.0.0", path: "../../worker/dist/main.js" },
+      },
+    };
+    const fixtureMain = join(cliDist, "main.js");
+    const home = makeHarness().createHome();
+
+    writeJson(manifestPath, legacyManifest);
+    const legacy = await runNodeScript(
+      fixtureMain,
+      ["daemon", "run", "--foreground", "--instance", "test", "--home", home.home],
+      home,
+    );
+    expect(legacy).toMatchObject({ code: 0, signal: null });
+    expect(existsSync(marker)).toBe(true);
+    rmSync(marker);
+
+    writeJson(manifestPath, fullManifest);
+    const valid = await runNodeScript(
+      fixtureMain,
+      ["daemon", "run", "--foreground", "--instance", "test", "--home", home.home],
+      home,
+    );
+    expect(valid).toMatchObject({ code: 0, signal: null });
+    expect(existsSync(marker)).toBe(true);
+
+    const writeWorkerPackage = (version: string, name = "@looper/worker"): void => {
+      writeJson(join(workerDir, "package.json"), {
+        name, version, private: true, type: "module",
+      });
+    };
+    const cases: readonly { readonly label: string; readonly apply: () => void; readonly undo: () => void }[] = [
+      {
+        label: "unknown top-level key",
+        apply: () => writeJson(manifestPath, { ...fullManifest, extra: true }),
+        undo: () => writeJson(manifestPath, fullManifest),
+      },
+      {
+        label: "unknown entries key",
+        apply: () => writeJson(manifestPath, {
+          ...fullManifest,
+          entries: { ...fullManifest.entries, extra: { ...fullManifest.entries.worker } },
+        }),
+        undo: () => writeJson(manifestPath, fullManifest),
+      },
+      {
+        label: "worker name mismatch",
+        apply: () => writeJson(manifestPath, {
+          ...fullManifest,
+          entries: {
+            ...fullManifest.entries,
+            worker: { ...fullManifest.entries.worker, name: "@looper/other" },
+          },
+        }),
+        undo: () => writeJson(manifestPath, fullManifest),
+      },
+      {
+        label: "worker version mismatch",
+        apply: () => writeJson(manifestPath, {
+          ...fullManifest,
+          entries: {
+            ...fullManifest.entries,
+            worker: { ...fullManifest.entries.worker, version: "9.9.9" },
+          },
+        }),
+        undo: () => writeJson(manifestPath, fullManifest),
+      },
+      {
+        label: "worker path mismatch",
+        apply: () => writeJson(manifestPath, {
+          ...fullManifest,
+          entries: {
+            ...fullManifest.entries,
+            worker: { ...fullManifest.entries.worker, path: "../../daemon/dist/main.js" },
+          },
+        }),
+        undo: () => writeJson(manifestPath, fullManifest),
+      },
+      {
+        label: "worker package version mismatch",
+        apply: () => writeWorkerPackage("0.0.1"),
+        undo: () => writeWorkerPackage("0.0.0"),
+      },
+      {
+        label: "worker package name mismatch",
+        apply: () => writeWorkerPackage("0.0.0", "@looper/other"),
+        undo: () => writeWorkerPackage("0.0.0"),
+      },
+      {
+        label: "redirected worker symlink",
+        apply: () => {
+          const target = join(workerDist, "other.js");
+          writeFileSync(target, "export {};\n", { mode: 0o644 });
+          rmSync(workerEntry);
+          symlinkSync(target, workerEntry);
+        },
+        undo: () => {
+          rmSync(workerEntry, { force: true });
+          writeFileSync(workerEntry, "export {};\n", { mode: 0o644 });
+        },
+      },
+      {
+        label: "group-writable worker entry",
+        apply: () => chmodSync(workerEntry, 0o664),
+        undo: () => chmodSync(workerEntry, 0o644),
+      },
+    ];
+    for (const item of cases) {
+      rmSync(marker, { force: true });
+      item.apply();
+      try {
+        const result = await runNodeScript(
+          fixtureMain,
+          ["daemon", "run", "--foreground", "--instance", "test", "--home", home.home],
+          home,
+        );
+        expect(result, item.label).toMatchObject({ code: 14, signal: null });
+        expect(result.stdout).toBe("");
+        expect(JSON.parse(result.stderr.trim())).toMatchObject({
+          event: "cli.error",
+          code: "INVALID_MANIFEST",
+          message: "Unable to resolve daemon executable",
+        });
+        expect(existsSync(marker), item.label).toBe(false);
+      } finally {
+        item.undo();
+      }
+    }
+  });
 });
 
 describe("CLI daemon status and foreground launch", () => {
@@ -680,7 +869,7 @@ describe("CLI daemon status and foreground launch", () => {
       version: DAEMON_VERSION,
       installation: home.config.installation,
       home: home.home,
-      schemaVersion: 1,
+      schemaVersion: STORE_SCHEMA_VERSION,
       recoveryStage: "ready",
       ready: true,
       revision: 1,
@@ -1432,7 +1621,7 @@ describe("typed client behavior", () => {
         version: DAEMON_VERSION,
         installation: home.config.installation,
         home: home.home,
-        schemaVersion: 1,
+        schemaVersion: STORE_SCHEMA_VERSION,
         recoveryStage: "starting",
         ready: false,
         revision: 1,
@@ -1481,5 +1670,55 @@ describe("typed client behavior", () => {
         }
       }
     }
+  });
+});
+
+describe("CLI loop source authorization (R2)", () => {
+  test("rejects --contract mixed with inline sources before reading the file or contacting a daemon", async () => {
+    const home = makeHarness().createHome();
+    const missingContract = join(home.root, "missing-contract.yaml");
+    const modelCanary = "sk-cliMixedCanary1234567890";
+    const target = ["--instance", "test", "--home", home.home];
+    const mixedCases: readonly (readonly string[])[] = [
+      ["start", "inline goal", "--contract", missingContract, "--yes", "--json", ...target],
+      ["start", "--contract", missingContract, "--model", modelCanary, "--yes", "--json", ...target],
+      ["start", "--model", "fixture/model", "--contract", missingContract, "--yes", ...target],
+      ["start", "--provider", "fixture", "--contract", missingContract, "--yes", ...target],
+      ["start", "--check", 'unit=["true"]', "--contract", missingContract, "--yes", ...target],
+      ["start", "--acceptance", "A1=nope", "--contract", missingContract, "--yes", ...target],
+      ["start", "--review", "independent", "--contract", missingContract, "--yes", ...target],
+      ["start", "--policy", "local", "--contract", missingContract, "--yes", ...target],
+      ["start", "--limits", "{}", "--contract", missingContract, "--yes", ...target],
+      ["start", "--max-attempts", "2", "--contract", missingContract, "--yes", ...target],
+      ["start", "--max-cost-micros", "10", "--contract", missingContract, ...target],
+    ];
+    for (const args of mixedCases) {
+      const result = await runCliCommand(args, home);
+      expect(result.code, args.join(" ")).toBe(2);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("INVALID_ARGUMENT");
+      expect(result.stderr).toContain("Use either --contract or inline goal options");
+      // Rejection precedes contract-file reading and any daemon contact.
+      expect(result.stderr).not.toContain("Contract file is unavailable");
+      expect(result.stderr.includes(modelCanary)).toBe(false);
+    }
+
+    // Legitimate combinations pass the mixed-source gate and fail later
+    // (no daemon is running in this home), never as a usage rejection.
+    const plain = await runCliCommand(
+      ["start", "Fix the fixture", "--json", ...target],
+      home,
+    );
+    expect(plain.code).toBe(10);
+    expect(plain.stderr).not.toContain("Use either");
+    const contractOnly = await runCliCommand(
+      ["start", "--contract", missingContract, "--project", home.root, "--yes", "--json", ...target],
+      home,
+    );
+    expect(contractOnly.stderr).not.toContain("Use either");
+    expect(contractOnly.code).not.toBe(0);
+    const help = await runCliCommand(["start", "--contract", missingContract, "--help"], home);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain("Loop commands");
   });
 });

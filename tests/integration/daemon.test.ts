@@ -5,11 +5,14 @@ import net from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
-  DAEMON_VERSION, DaemonError, openStore, resolveConfig, startDaemon,
+  ClientError, createClient,
+} from "@looper/client";
+import {
+  DAEMON_VERSION, DaemonError, openStore, resolveConfig, startDaemon, STORE_SCHEMA_VERSION,
   type DaemonHandle,
 } from "@looper/daemon";
 import {
-  encodeFrame, type ClientFrame, type EventFrame,
+  encodeFrame, FrameReader, HELLO_CAPABILITIES, type ClientFrame, type EventFrame,
 } from "@looper/protocol";
 import { afterEach, describe, expect, test } from "vitest";
 import {
@@ -157,7 +160,7 @@ describe("single-owner local daemon", () => {
       version: DAEMON_VERSION,
       installation: home.config.installation,
       home: home.home,
-      schemaVersion: 1,
+      schemaVersion: STORE_SCHEMA_VERSION,
       recoveryStage: "ready",
       ready: true,
       revision: 1,
@@ -241,7 +244,7 @@ describe("single-owner local daemon", () => {
         version: DAEMON_VERSION,
         installation: home.config.installation,
         home: home.home,
-        schemaVersion: 1,
+        schemaVersion: STORE_SCHEMA_VERSION,
         recoveryStage: "starting",
         ready: false,
         revision: 1,
@@ -765,10 +768,297 @@ describe("single-owner local daemon", () => {
     await restarted.close();
 
     const newerHome = harness.createHome();
-    setSchemaVersion(newerHome, 2);
+    setSchemaVersion(newerHome, STORE_SCHEMA_VERSION + 1);
     const newerDaemon = harness.spawn(newerHome);
     expect(await newerDaemon.exited).toEqual({ code: 5, signal: null });
     expect(findErrorLine(newerDaemon.stderrLines)).toMatchObject({ code: "STORE_SCHEMA_NEWER" });
     expect(existsSync(newerHome.socketPath)).toBe(false);
+  });
+
+  test("explicitly dispatches active loop frames and rejects malformed or unsupported methods safely", async () => {
+    const harness = makeHarness();
+    const home = harness.createHome();
+    const handle = trackHandle(await startDaemon(home.config));
+    const client = await connect(home.socketPath);
+    const hello = await client.helloResult(home.config.installation);
+    expect(hello.capabilities).toEqual(["daemon.status", "events.subscribe"]);
+
+    const optedIn = await connect(home.socketPath);
+    const optedFrame: ClientFrame = {
+      v: 1,
+      id: optedIn.nextId("hello"),
+      kind: "command",
+      method: "hello",
+      params: {
+        majors: [1],
+        client: "test",
+        installation: home.config.installation,
+        capabilities: ["loop"],
+      },
+    };
+    const optedHello = await optedIn.request(optedFrame);
+    expect(optedHello).toMatchObject({
+      kind: "result",
+      method: "hello",
+      result: {
+        major: 1,
+        installation: home.config.installation,
+        capabilities: [...HELLO_CAPABILITIES],
+      },
+    });
+    optedIn.end();
+    await optedIn.waitForClose();
+
+    const typed = await createClient({
+      socketPath: home.socketPath,
+      installation: home.config.installation,
+      client: "test",
+    });
+    try {
+      const listed = await typed.listLoops();
+      expect(listed).toEqual({ loops: [], lastSequence: 0, truncated: false });
+      const missing = await typed.inspectLoop({ loopId: "missing-loop" }).then(
+        () => undefined,
+        (error: unknown) => error,
+      );
+      expect(missing).toBeInstanceOf(ClientError);
+      expect(missing).toMatchObject({ code: "NOT_FOUND", retryable: false });
+      expect((await typed.status()).revision).toBe(0);
+      const notOptedIn = await connect(home.socketPath);
+      await notOptedIn.helloResult(home.config.installation);
+      await notOptedIn.writeRaw(`${JSON.stringify({
+        v: 1, id: "loop-opt-1", kind: "command", method: "loop.list",
+        params: { limit: 50 },
+      })}\n`);
+      const notOptedResponse = await notOptedIn.readFrame();
+      expect(notOptedResponse).toMatchObject({
+        kind: "error", error: { code: "INCOMPATIBLE", retryable: false },
+      });
+      await notOptedIn.waitForClose();
+      const afterRejected = await typed.listLoops();
+      expect(afterRejected).toEqual({ loops: [], lastSequence: 0, truncated: false });
+    } finally {
+      await typed.close();
+    }
+    client.end();
+    await client.waitForClose();
+
+    const canary = "sk-protocol-canary-123456";
+    const unsupported = await connect(home.socketPath);
+    await unsupported.helloResult(home.config.installation);
+    await unsupported.writeRaw(`${JSON.stringify({
+      v: 1, id: "loop-bad-1", kind: "command", method: "loop.amend",
+      params: { canary },
+    })}\n`);
+    const unsupportedResponse = await unsupported.readFrame();
+    expect(unsupportedResponse).toMatchObject({
+      kind: "error", error: { code: "INVALID_INPUT", retryable: false },
+    });
+    expect(JSON.stringify(unsupportedResponse)).not.toContain(canary);
+    await unsupported.waitForClose();
+
+    const malformed = await connect(home.socketPath);
+    await malformed.helloResult(home.config.installation);
+    await malformed.writeRaw(`${JSON.stringify({
+      v: 1, id: "loop-bad-2", kind: "command", method: "loop.pause",
+      params: { canary },
+    })}\n`);
+    const malformedResponse = await malformed.readFrame();
+    expect(malformedResponse).toMatchObject({
+      kind: "error", error: { code: "INVALID_INPUT", retryable: false },
+    });
+    expect(JSON.stringify(malformedResponse)).not.toContain(canary);
+    await malformed.waitForClose();
+
+    await handle.close();
+  });
+
+  test("typed loop methods opt in per request and never mutate a daemon without loop capabilities", async () => {
+    const home = makeHarness().createHome();
+    let loopHello: Extract<ClientFrame, { method: "hello" }> | undefined;
+    let legacyHelloCapabilitiesSeen = false;
+    let receivedAfterHello = false;
+    const server = net.createServer((socket) => {
+      const reader = new FrameReader<"client">("client");
+      socket.on("error", () => undefined);
+      socket.on("data", (chunk: Buffer) => {
+        let frames: ClientFrame[];
+        try {
+          frames = reader.push(chunk);
+        } catch {
+          socket.destroy();
+          return;
+        }
+        for (const frame of frames) {
+          if (frame.method !== "hello") {
+            receivedAfterHello = true;
+            continue;
+          }
+          if (frame.params.capabilities === undefined) legacyHelloCapabilitiesSeen = true;
+          else if (frame.params.capabilities.includes("loop")) loopHello = frame;
+          socket.write(encodeFrame({
+            v: 1,
+            id: frame.id,
+            kind: "result",
+            method: "hello",
+            result: {
+              major: 1,
+              installation: home.config.installation,
+              capabilities: ["daemon.status", "events.subscribe"],
+            },
+          }, "server"));
+        }
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(home.socketPath, () => resolve());
+    });
+    const client = await createClient({
+      socketPath: home.socketPath,
+      installation: home.config.installation,
+      client: "test",
+    });
+    try {
+      const error = await client.listLoops().then(() => undefined, (caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ClientError);
+      expect(error).toMatchObject({ code: "INCOMPATIBLE", retryable: false });
+      await new Promise<void>((resolve) => setTimeout(resolve, 25));
+      expect(legacyHelloCapabilitiesSeen).toBe(true);
+      expect(loopHello?.params.capabilities).toEqual(["loop"]);
+      expect(receivedAfterHello).toBe(false);
+    } finally {
+      await client.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("R2: subscriptions redact secret-bearing correlations while preserving sequence and type", async () => {
+    const home = makeHarness().createHome();
+    const recognizable = "sk-subscriptionCanary1234567890";
+    const opaque = "OpaqueSubscriptionCanary918273645";
+    const workerDir = join(home.home, "worker", ".looper", "worker");
+    mkdirSync(workerDir, { recursive: true, mode: 0o700 });
+    const authPath = join(workerDir, "auth.json");
+    writeFileSync(authPath, JSON.stringify({
+      fixture: { type: "api_key", key: opaque },
+    }), { mode: 0o600 });
+    chmodSync(authPath, 0o600);
+    const store = openStore(home.home, { clock: deterministicClock() });
+    try {
+      store.applyOnce("test", "seed-r2-correlations", {}, (context) => {
+        context.emit({
+          type: "test.event",
+          correlationId: recognizable,
+          causationId: "cmd-scope",
+        });
+        context.emit({
+          type: "test.event",
+          correlationId: opaque,
+          causationId: recognizable,
+        });
+        return { ok: true };
+      });
+    } finally {
+      store.close();
+    }
+    const handle = trackHandle(await startDaemon(home.config));
+    const client = await createClient({
+      socketPath: home.socketPath,
+      installation: home.config.installation,
+      client: "test",
+    });
+    try {
+      const subscription = await client.subscribe(0);
+      const frames = [
+        await subscription.next({ deadlineMs: 5_000 }),
+        await subscription.next({ deadlineMs: 5_000 }),
+      ];
+      subscription.close();
+      expect(frames.map((frame) => frame.sequence)).toEqual([1, 2]);
+      expect(frames.map((frame) => frame.type)).toEqual(["test.event", "test.event"]);
+      const serialized = JSON.stringify(frames);
+      expect(serialized.includes(recognizable)).toBe(false);
+      expect(serialized.includes(opaque)).toBe(false);
+      expect(frames[0]!.correlationId).toBe("redacted");
+      expect(frames[0]!.causationId).toBe("cmd-scope");
+      expect(frames[1]!.correlationId).toBe("redacted");
+      expect(frames[1]!.causationId).toBe("redacted");
+    } finally {
+      await client.close();
+      await handle.close();
+    }
+  });
+
+  test("R2: daemon boundary rejects YAML sources mixed with inline fields", async () => {
+    const home = makeHarness().createHome();
+    const handle = trackHandle(await startDaemon(home.config));
+    const inlineCanary = "sk-mixedInlineCanary1234567890";
+    const mixedSource = {
+      kind: "yaml",
+      content: "goal: from yaml\n",
+      goal: inlineCanary,
+      model: { provider: "fixture", model: "fixture-model" },
+    };
+    const frames: readonly Record<string, unknown>[] = [
+      {
+        v: 1,
+        id: "loop-mixed-preview",
+        kind: "command",
+        method: "loop.preview",
+        params: { projectPath: "/tmp/mixed-project", source: mixedSource },
+      },
+      {
+        v: 1,
+        id: "loop-mixed-start",
+        kind: "command",
+        method: "loop.start",
+        key: "mixed-start-key",
+        params: {
+          projectPath: "/tmp/mixed-project",
+          source: mixedSource,
+          confirmedDigest: "0".repeat(64),
+          configDigest: "0".repeat(64),
+          confirm: true,
+        },
+      },
+    ];
+    for (const frame of frames) {
+      const client = await connect(home.socketPath);
+      const helloFrame: ClientFrame = {
+        v: 1,
+        id: client.nextId("hello"),
+        kind: "command",
+        method: "hello",
+        params: {
+          majors: [1],
+          client: "test",
+          installation: home.config.installation,
+          capabilities: ["loop"],
+        },
+      };
+      const hello = await client.request(helloFrame);
+      expect(hello.kind).toBe("result");
+      await client.writeRaw(`${JSON.stringify(frame)}\n`);
+      const response = await client.readFrame();
+      expect(response).toMatchObject({
+        kind: "error",
+        error: { code: "INVALID_INPUT", retryable: false },
+      });
+      expect(JSON.stringify(response).includes(inlineCanary)).toBe(false);
+      await client.waitForClose();
+    }
+    const typed = await createClient({
+      socketPath: home.socketPath,
+      installation: home.config.installation,
+      client: "test",
+    });
+    try {
+      expect(await typed.listLoops()).toEqual({ loops: [], lastSequence: 0, truncated: false });
+      expect((await typed.status()).revision).toBe(0);
+    } finally {
+      await typed.close();
+      await handle.close();
+    }
   });
 });

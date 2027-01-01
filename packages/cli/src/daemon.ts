@@ -3,7 +3,7 @@ import {
   closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ClientError, createClient, type LooperClient,
@@ -27,6 +27,8 @@ const EXPECTED_CLI_PACKAGE = "@looper/cli";
 // Kept as data rather than an import so package-boundary fences stay explicit.
 const EXPECTED_DAEMON_PACKAGE = "@looper" + "/" + "daemon";
 const EXPECTED_DAEMON_DIR = "daemon";
+const EXPECTED_WORKER_PACKAGE = "@looper" + "/" + "worker";
+const EXPECTED_WORKER_DIR = "worker";
 
 class TargetError extends Error {
   constructor() {
@@ -251,7 +253,7 @@ function readConfigPin(home: string): ConfigPin {
   return pin;
 }
 
-function resolveTarget(
+export function resolveTarget(
   instance: string,
   explicitHome: string | undefined,
   io: CliIO,
@@ -443,6 +445,7 @@ interface BuildManifest {
   readonly entries: {
     readonly cli: ManifestEntry;
     readonly daemon: ManifestEntry;
+    readonly worker?: ManifestEntry;
   };
 }
 
@@ -456,7 +459,7 @@ function parseEntry(value: unknown): ManifestEntry {
     typeof name !== "string" || !/^@looper\/[a-z-]+$/.test(name) ||
     typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/.test(version) ||
     typeof path !== "string" || path.length === 0 || path.length > 512 ||
-    path.includes("\0") || isAbsolute(path)
+    path.includes("\0") || path.includes("\\") || isAbsolute(path)
   ) {
     throw new ManifestError();
   }
@@ -478,17 +481,26 @@ function readManifest(manifestDir: string): BuildManifest {
     throw new ManifestError();
   }
   for (const key of Object.keys(raw.entries)) {
-    if (key !== "cli" && key !== "daemon") throw new ManifestError();
+    if (key !== "cli" && key !== "daemon" && key !== "worker") throw new ManifestError();
   }
   const cli = parseEntry(raw.entries.cli);
   const daemon = parseEntry(raw.entries.daemon);
+  const worker = raw.entries.worker === undefined
+    ? undefined
+    : parseEntry(raw.entries.worker);
+  const entries = [cli, daemon, ...(worker === undefined ? [] : [worker])];
   if (
-    cli.version !== raw.version || daemon.version !== raw.version ||
-    cli.name === daemon.name || cli.path === daemon.path
+    entries.some((entry) => entry.version !== raw.version) ||
+    new Set(entries.map((entry) => entry.name)).size !== entries.length ||
+    new Set(entries.map((entry) => entry.path)).size !== entries.length
   ) {
     throw new ManifestError();
   }
-  return { manifestVersion: 1, version: raw.version, entries: { cli, daemon } };
+  return {
+    manifestVersion: 1,
+    version: raw.version,
+    entries: { cli, daemon, ...(worker === undefined ? {} : { worker }) },
+  };
 }
 
 function resolveExpectedEntry(
@@ -500,6 +512,8 @@ function resolveExpectedEntry(
     throw new ManifestError();
   }
   if (entry.path.includes("\0") || isAbsolute(entry.path)) throw new ManifestError();
+  const expectedRelative = relative(manifestDir, expected.path).split(sep).join("/");
+  if (entry.path !== expectedRelative) throw new ManifestError();
   const resolved = resolve(manifestDir, entry.path);
   if (resolved !== expected.path) throw new ManifestError();
   let stat;
@@ -552,11 +566,27 @@ function resolveDaemonEntry(): string {
     version: manifest.version,
     path: expectedCliEntry,
   });
-  return resolveExpectedEntry(manifest.entries.daemon, distDir, {
+  const daemonEntry = resolveExpectedEntry(manifest.entries.daemon, distDir, {
     name: EXPECTED_DAEMON_PACKAGE,
     version: manifest.version,
     path: expectedDaemonEntry,
   });
+  if (manifest.entries.worker !== undefined) {
+    const workerPackageDir = join(packagesDir, EXPECTED_WORKER_DIR);
+    const workerIdentity = readPackageIdentity(join(workerPackageDir, "package.json"));
+    if (
+      workerIdentity.name !== EXPECTED_WORKER_PACKAGE ||
+      workerIdentity.version !== manifest.version
+    ) {
+      throw new ManifestError();
+    }
+    resolveExpectedEntry(manifest.entries.worker, distDir, {
+      name: EXPECTED_WORKER_PACKAGE,
+      version: manifest.version,
+      path: join(workerPackageDir, "dist", "main.js"),
+    });
+  }
+  return daemonEntry;
 }
 
 function classifyClientError(error: unknown): {

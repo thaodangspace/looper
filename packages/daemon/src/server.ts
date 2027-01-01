@@ -1,9 +1,10 @@
 import { chmodSync, linkSync, lstatSync, unlinkSync } from "node:fs";
 import net, { type Socket } from "node:net";
 import {
-  encodeFrame, FrameReader, MAX_FRAME_BYTES, negotiateHello, ProtocolError,
-  type ClientFrame, type DaemonStatus, type ErrorCode, type EventFrame,
-  type Installation, type ServerFrame, type WireError,
+  ActiveFrameReader, encodeActiveFrame, HELLO_CAPABILITIES, LOOP_HELLO_OPT_IN, MAX_FRAME_BYTES,
+  negotiateHello, ProtocolError,
+  type ActiveClientFrame, type ActiveServerFrame, type DaemonStatus, type ErrorCode,
+  type EventFrame, type Installation, type LoopCommand, type WireError,
 } from "@looper/protocol";
 import type { ResolvedConfig } from "./config.js";
 import { DAEMON_VERSION, HealthMonitor } from "./health.js";
@@ -15,6 +16,11 @@ import {
   DEFAULT_READ_LIMIT, openStore, StoreError, type Store,
 } from "./storage/database.js";
 import type { EventPage } from "./storage/events.js";
+import {
+  assertLoopResumeBinding, controlLoopCommandWithOutcome, inspectLoopCommand, listLoopCommand,
+  LoopControlError, previewLoopCommand, readLoopLogsCommand, startLoopCommand,
+} from "./controls.js";
+import { createLoopRunner, redactWithWorkerSecrets, type LoopRunner } from "./runner.js";
 
 const MAX_QUEUE_BYTES = 8 * MAX_FRAME_BYTES;
 const MIN_FRAME_BYTES = 1024;
@@ -373,16 +379,18 @@ interface ConnectionContext {
   readonly config: ResolvedConfig;
   readonly store: Store;
   readonly health: HealthMonitor;
+  readonly runner: LoopRunner;
   readonly onClose: (connection: Connection) => void;
 }
 
 class Connection {
-  private readonly reader: FrameReader<"client">;
+  private readonly reader: ActiveFrameReader<"client">;
   private readonly maxFrameBytes: number;
   private readonly maxQueueBytes: number;
   private readonly closedPromise: Promise<void>;
   private resolveClosed!: () => void;
   private helloDone = false;
+  private loopCapabilitiesNegotiated = false;
   private closed = false;
   private closing = false;
   private endCalled = false;
@@ -399,7 +407,7 @@ class Connection {
   ) {
     this.maxFrameBytes = context.config.transport.maxFrameBytes;
     this.maxQueueBytes = context.config.transport.maxQueueBytes;
-    this.reader = new FrameReader<"client">("client", this.maxFrameBytes);
+    this.reader = new ActiveFrameReader<"client">("client", this.maxFrameBytes);
     this.closedPromise = new Promise<void>((resolve) => {
       this.resolveClosed = resolve;
     });
@@ -448,7 +456,7 @@ class Connection {
 
   private onData(chunk: Buffer): void {
     if (this.closed || this.closing) return;
-    let frames: ClientFrame[];
+    let frames: ActiveClientFrame[];
     try {
       frames = this.reader.push(chunk);
     } catch (error) {
@@ -457,7 +465,7 @@ class Connection {
     }
     for (const frame of frames) {
       if (this.closed || this.closing) break;
-      this.handleFrame(frame);
+      void this.handleFrame(frame).catch(() => this.destroy());
     }
   }
 
@@ -500,7 +508,7 @@ class Connection {
     this.destroy();
   }
 
-  private handleFrame(frame: ClientFrame): void {
+  private async handleFrame(frame: ActiveClientFrame): Promise<void> {
     if (!this.helloDone) {
       if (frame.method !== "hello") {
         this.sendErrorAndClose(frame.id, "INVALID_INPUT", "hello must be the first request", false);
@@ -517,13 +525,201 @@ class Connection {
       this.handleStatus(frame.id);
       return;
     }
-    this.handleSubscribe(frame.id, frame.params.cursor);
+    if (frame.method === "events.subscribe") {
+      this.handleSubscribe(frame.id, frame.params.cursor);
+      return;
+    }
+    if (!frame.method.startsWith("loop.")) {
+      this.sendErrorAndClose(frame.id, "INVALID_INPUT", "Unsupported method", false);
+      return;
+    }
+    if (!this.loopCapabilitiesNegotiated) {
+      this.sendErrorAndClose(
+        frame.id,
+        "INCOMPATIBLE",
+        "Loop capabilities were not negotiated",
+        false,
+      );
+      return;
+    }
+    if (this.context.health.snapshot().recoveryStage !== "ready") {
+      this.sendError(frame.id, "UNAVAILABLE", "Daemon is not ready", true);
+      return;
+    }
+    await this.handleLoopCommand(frame as LoopCommand);
   }
 
-  private handleHello(id: string, params: Extract<ClientFrame, { method: "hello" }>["params"]): void {
+  private async handleLoopCommand(frame: LoopCommand): Promise<void> {
+    try {
+      switch (frame.method) {
+        case "loop.preview": {
+          const result = await previewLoopCommand(
+            frame.params,
+            this.context.config.home,
+            this.context.config.digest,
+          );
+          this.sendFrame({ v: 1, id: frame.id, kind: "result", method: "loop.preview", result });
+          return;
+        }
+        case "loop.start": {
+          const outcome = await startLoopCommand(
+            this.context.store,
+            this.context.config.home,
+            frame.params,
+            frame.key,
+            this.context.config.digest,
+          );
+          if (outcome.created) this.context.runner.kick(outcome.result.loopId);
+          this.sendFrame({
+            v: 1, id: frame.id, kind: "result", method: "loop.start", result: outcome.result,
+          });
+          return;
+        }
+        case "loop.list": {
+          const result = listLoopCommand(
+            this.context.store,
+            frame.params,
+            this.context.config.home,
+          );
+          this.sendFrame({ v: 1, id: frame.id, kind: "result", method: "loop.list", result });
+          return;
+        }
+        case "loop.inspect": {
+          const result = inspectLoopCommand(
+            this.context.store,
+            frame.params,
+            this.context.config.home,
+          );
+          this.sendFrame({ v: 1, id: frame.id, kind: "result", method: "loop.inspect", result });
+          return;
+        }
+        case "loop.logs": {
+          const result = readLoopLogsCommand(
+            this.context.store,
+            frame.params,
+            this.context.config.home,
+          );
+          this.sendFrame({ v: 1, id: frame.id, kind: "result", method: "loop.logs", result });
+          return;
+        }
+        case "loop.pause": {
+          const outcome = controlLoopCommandWithOutcome(
+            this.context.store,
+            {
+              method: "pause",
+              loopId: frame.params.loopId,
+              expectedRevision: frame.params.expectedRevision,
+            },
+            frame.key,
+          );
+          if (outcome.created) this.context.runner.notifyControl(frame.params.loopId);
+          this.sendFrame({
+            v: 1, id: frame.id, kind: "result", method: "loop.pause", result: outcome.result,
+          });
+          return;
+        }
+        case "loop.resume": {
+          const outcome = controlLoopCommandWithOutcome(
+            this.context.store,
+            {
+              method: "resume",
+              loopId: frame.params.loopId,
+              expectedRevision: frame.params.expectedRevision,
+            },
+            frame.key,
+            {
+              beforeNew: () => assertLoopResumeBinding(
+                this.context.store,
+                this.context.config.home,
+                frame.params.loopId,
+                this.context.config.digest,
+              ),
+            },
+          );
+          if (outcome.created) this.context.runner.notifyControl(frame.params.loopId);
+          this.sendFrame({
+            v: 1, id: frame.id, kind: "result", method: "loop.resume", result: outcome.result,
+          });
+          return;
+        }
+        case "loop.stop": {
+          const outcome = controlLoopCommandWithOutcome(
+            this.context.store,
+            {
+              method: "stop",
+              loopId: frame.params.loopId,
+              expectedRevision: frame.params.expectedRevision,
+              emergency: frame.params.emergency,
+            },
+            frame.key,
+          );
+          if (outcome.created) this.context.runner.notifyControl(frame.params.loopId);
+          this.sendFrame({
+            v: 1, id: frame.id, kind: "result", method: "loop.stop", result: outcome.result,
+          });
+          return;
+        }
+      }
+    } catch (error) {
+      this.sendLoopControlError(frame.id, error);
+    }
+  }
+
+  private safeWireMessage(message: string): string {
+    const redacted = redactWithWorkerSecrets(this.context.config.home, message, {
+      maxBytes: 1024,
+    });
+    const cleaned = redacted.replace(/[\x00-\x1f\x7f]+/g, " ").trim();
+    return cleaned.length === 0 ? "Loop command failed" : cleaned;
+  }
+
+  private safeSubscriptionId(value: string): string {
+    // Event correlations are delivered verbatim to subscribers, so any
+    // secret-bearing (configured or recognizable) correlation is replaced
+    // rather than streamed. Sequence and type remain intact for cursors.
+    if (redactWithWorkerSecrets(this.context.config.home, value) !== value) {
+      return "redacted";
+    }
+    return /^[a-zA-Z0-9._:-]{1,128}$/.test(value) ? value : "redacted";
+  }
+
+  private sendLoopControlError(id: string, error: unknown): void {
+    if (error instanceof LoopControlError) {
+      this.sendError(id, error.code, this.safeWireMessage(error.message), error.options.retryable === true);
+      return;
+    }
+    if (error instanceof StoreError) {
+      if (error.code === "GAP") {
+        const details: WireError["details"] = {};
+        const first = error.details.firstSequence;
+        const last = error.details.lastSequence;
+        if (typeof first === "number" && Number.isSafeInteger(first) && first >= 1) {
+          details.firstSequence = first;
+        }
+        if (typeof last === "number" && Number.isSafeInteger(last) && last >= 0) {
+          details.lastSequence = last;
+        }
+        this.sendError(id, "GAP", "Event cursor is no longer available", false, details);
+        return;
+      }
+      if (error.code === "STORE_CLOSED") {
+        this.sendError(id, "UNAVAILABLE", "Daemon is stopping", true);
+        return;
+      }
+      if (error.code === "INVALID_INPUT") {
+        this.sendError(id, "INVALID_INPUT", "Invalid loop input", false);
+        return;
+      }
+    }
+    this.sendError(id, "INTERNAL", "Loop command failed", false);
+  }
+
+  private handleHello(id: string, params: Extract<ActiveClientFrame, { method: "hello" }>["params"]): void {
     let result;
     try {
-      result = negotiateHello(params, this.context.config.installation);
+      result = negotiateHello(params, this.context.config.installation, {
+        capabilities: HELLO_CAPABILITIES,
+      });
     } catch (error) {
       if (error instanceof ProtocolError) {
         this.sendErrorAndClose(id, error.code, "Incompatible protocol or installation", false);
@@ -534,6 +730,9 @@ class Connection {
     }
     if (this.sendFrame({ v: 1, id, kind: "result", method: "hello", result })) {
       this.helloDone = true;
+      this.loopCapabilitiesNegotiated =
+        params.capabilities?.includes(LOOP_HELLO_OPT_IN) === true &&
+        result.capabilities.some((capability) => capability.startsWith("loop."));
     }
   }
 
@@ -623,8 +822,10 @@ class Connection {
           sequence: event.sequence,
           type: event.type,
           timestamp: event.timestamp,
-          correlationId: event.correlationId,
-          ...(event.causationId === undefined ? {} : { causationId: event.causationId }),
+          correlationId: this.safeSubscriptionId(event.correlationId),
+          ...(event.causationId === undefined
+            ? {}
+            : { causationId: this.safeSubscriptionId(event.causationId) }),
         };
         if (!this.sendFrame(frame)) return;
         await yieldToEventLoop();
@@ -669,11 +870,11 @@ class Connection {
     });
   }
 
-  private sendFrame(frame: ServerFrame): boolean {
+  private sendFrame(frame: ActiveServerFrame): boolean {
     if (this.closed || this.endCalled) return false;
     let bytes: Buffer;
     try {
-      bytes = encodeFrame(frame, "server", this.maxFrameBytes);
+      bytes = encodeActiveFrame(frame, "server", this.maxFrameBytes);
     } catch {
       this.destroy();
       return false;
@@ -755,6 +956,7 @@ export async function startDaemon(
 
   const owner = acquireHomeOwnership(config.home);
   let store: Store | undefined;
+  let runner: LoopRunner | undefined;
   let server: net.Server | undefined;
   let ownedSocket: { readonly dev: number; readonly ino: number } | undefined;
   let stopping = false;
@@ -784,6 +986,11 @@ export async function startDaemon(
       }
     } finally {
       try {
+        if (runner !== undefined) await runner.close();
+      } catch {
+        // Finish releasing ownership even when active workers are already gone.
+      }
+      try {
         store?.close();
       } catch {
         // Finish releasing ownership even when the database is already closed.
@@ -805,6 +1012,11 @@ export async function startDaemon(
       throw mapStoreOpenError(error);
     }
     store = opened;
+    runner = createLoopRunner({
+      store: opened,
+      home: config.home,
+      configDigest: config.digest,
+    });
     health.observe(store.health());
     throwIfAborted(options.signal);
 
@@ -820,6 +1032,7 @@ export async function startDaemon(
       config,
       store,
       health,
+      runner,
       onClose: (connection) => {
         connections.delete(connection);
       },
@@ -845,7 +1058,9 @@ export async function startDaemon(
     health.setStage("starting");
     try {
       await waitWithAbort(
-        Promise.resolve().then(() => options.recoveryBarrier()),
+        Promise.resolve()
+          .then(() => options.recoveryBarrier())
+          .then(() => runner!.recover()),
         options.signal,
       );
     } catch (error) {

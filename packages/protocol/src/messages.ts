@@ -3,9 +3,13 @@ import { isAbsolute } from "node:path";
 import { z } from "zod";
 import { ProtocolError, wireError } from "./errors.js";
 
-const id = z.string().max(128).regex(/^[a-zA-Z0-9._:-]+$/);
-const cursor = z.int().nonnegative();
-const version = z.literal(1);
+export const PROTOCOL_VERSION = 1 as const;
+export const identifierSchema = z.string().max(128).regex(/^[a-zA-Z0-9._:-]+$/);
+export const cursorSchema = z.int().nonnegative();
+export const protocolVersionSchema = z.literal(PROTOCOL_VERSION);
+const id = identifierSchema;
+const cursor = cursorSchema;
+const version = protocolVersionSchema;
 export const installationSchema = z.strictObject({
   instance: z.enum(["stable", "dev", "test"]),
   installationId: id,
@@ -25,16 +29,36 @@ function boundedArray<T extends z.ZodType>(item: T, max: number) {
     .pipe(z.array(item));
 }
 
+export const HELLO_CAPABILITIES = [
+  "daemon.status", "events.subscribe",
+  "loop.preview", "loop.start", "loop.list", "loop.inspect", "loop.logs",
+  "loop.pause", "loop.resume", "loop.stop",
+] as const;
+export type HelloCapability = (typeof HELLO_CAPABILITIES)[number];
+const DEFAULT_CAPABILITIES: readonly HelloCapability[] = [
+  "daemon.status", "events.subscribe",
+];
+export const LOOP_HELLO_OPT_IN = "loop" as const;
+export type HelloOptInCapability = typeof LOOP_HELLO_OPT_IN;
+
 const hello = z.strictObject({
   majors: boundedArray(z.int().positive(), 16).refine((values) => values.length > 0),
   client: z.enum(["cli", "tui", "pi-extension", "test"]),
   installation: installationSchema,
   cursor: cursor.optional(),
+  capabilities: boundedArray(z.enum([LOOP_HELLO_OPT_IN]), 1)
+    .refine((values) => new Set(values).size === values.length, {
+      message: "Hello capabilities must be unique",
+    })
+    .optional(),
 });
 const helloResult = z.strictObject({
   major: z.int().positive(),
   installation: installationSchema,
-  capabilities: boundedArray(z.enum(["daemon.status", "events.subscribe"]), 2),
+  capabilities: boundedArray(z.enum(HELLO_CAPABILITIES), HELLO_CAPABILITIES.length)
+    .refine((values) => new Set(values).size === values.length, {
+      message: "Capabilities must be unique",
+    }),
 });
 export type Hello = z.infer<typeof hello>;
 export type HelloResult = Omit<z.infer<typeof helloResult>, "major"> & { major: 1 };
@@ -99,10 +123,32 @@ function requireV1(majors: number[], requestId?: string): void {
   }
 }
 
-export function negotiateHello(params: Hello, expected: Installation): HelloResult {
+export interface HelloOptions {
+  readonly capabilities?: readonly HelloCapability[];
+}
+
+export function negotiateHello(
+  params: Hello,
+  expected: Installation,
+  options: HelloOptions = {},
+): HelloResult {
   requireV1(params.majors);
   assertInstallation(params.installation, expected);
-  return { major: 1, installation: expected, capabilities: ["daemon.status", "events.subscribe"] };
+  const advertisedInput = options.capabilities ?? HELLO_CAPABILITIES;
+  const validated = helloResult.shape.capabilities.safeParse(advertisedInput);
+  if (!validated.success || new Set(validated.data).size !== validated.data.length) {
+    throw new TypeError("Invalid negotiated capabilities");
+  }
+  const optIn = params.capabilities?.includes(LOOP_HELLO_OPT_IN) === true;
+  if (!optIn) {
+    const advertised = new Set(validated.data);
+    return {
+      major: 1,
+      installation: expected,
+      capabilities: DEFAULT_CAPABILITIES.filter((capability) => advertised.has(capability)),
+    };
+  }
+  return { major: 1, installation: expected, capabilities: validated.data };
 }
 
 export function validateFrame<D extends Direction>(value: unknown, direction: D): FrameFor<D> {
