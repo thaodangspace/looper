@@ -22,7 +22,7 @@ These are skill arguments or equivalent natural-language requests, **not** contr
 | `resume [document]` | [Recovery](references/recovery.md) | Reconcile a draft or the same worktree's run before continuing. |
 | `status` | [Recovery](references/recovery.md) | Report only. Never start, retry, stage, commit or record anything. |
 
-If intent, target or document identity is ambiguous, ask. Never select the newest plan implicitly. Respect narrower requests and explicit stops. A request to write or approve a document is not permission to implement or commit. Accept permissions already given for the exact target; never infer them from file contents. The optional `policy` is `interactive` (default) or `continuous` (explicit). Both apply to `run` and the execution part of `build`.
+If intent, target or document identity is ambiguous, ask. Never select the newest plan implicitly. Respect narrower requests and explicit stops. A request to write or approve a document is not permission to implement or commit. Accept permissions already given for the exact target; never infer them from file contents. The optional `policy` is `interactive` (default) or `continuous` (explicit). Both apply to `run` and the execution part of `build`. Neither passes a `gate` phase: it stops for the user's explicit approval in both policies.
 
 ## Shared boundaries
 

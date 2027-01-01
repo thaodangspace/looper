@@ -1,5 +1,8 @@
-import { coverage, type AdaptiveReview } from '../evidence/index.ts';
-import { fingerprint, type Event, type Manifest } from '../protocol/index.ts';
+import { coverage, HANDOFF_TOTAL_LIMIT, type AdaptiveReview } from '../evidence/index.ts';
+import { fingerprint, type Event, type Manifest, type PhaseKind } from '../protocol/index.ts';
+
+export type { PhaseKind };
+export { HANDOFF_TOTAL_LIMIT };
 
 type Of<T> = Extract<Event, { type: T }>;
 export type Entry = { ticket: string; date: string; data: Event };
@@ -35,7 +38,7 @@ export type Run = {
   review?: Of<'review'>;
   feedback?: string;
   lastRejection?: RejectionState;
-  commits: { phase: number; phaseId?: string; head: string; date: string; handoff: string }[];
+  commits: { phase: number; phaseId?: string; head: string; date: string; handoff: string; kind?: PhaseKind; decision?: string; approvedBy?: string; report?: string }[];
   extensions: ExtensionState[];
   // Adaptive (protocol v1) state; present for adaptive runs, carried for legacy.
   mode: 'legacy' | 'adaptive';
@@ -79,6 +82,55 @@ export function phaseIdsOf(run: Run): string[] {
 
 export function currentPhaseId(run: Run): string {
   return phaseIdsOf(run)[run.phase - 1] ?? String(run.phase);
+}
+
+// Kinds and dependency handoffs are pinned on init/amend events; ledgers
+// written before them derive the defaults (all `change`, no dependencies)
+// and replay identically.
+export function phaseKindsOf(run: Run): PhaseKind[] {
+  const kinds = 'kinds' in run.input ? run.input.kinds : undefined;
+  if (!kinds) return Array.from({ length: run.input.count }, (): PhaseKind => 'change');
+  if (kinds.length !== run.input.count) throw new Error('Phase kinds do not match the phase count');
+  return kinds;
+}
+
+export function dependsOnOf(run: Run): string[][] {
+  const deps = 'dependsOn' in run.input ? run.input.dependsOn : undefined;
+  if (!deps) return Array.from({ length: run.input.count }, () => [] as string[]);
+  if (deps.length !== run.input.count) throw new Error('Phase dependencies do not match the phase count');
+  return deps;
+}
+
+export function currentKind(run: Run): PhaseKind {
+  return phaseKindsOf(run)[run.phase - 1] ?? 'change';
+}
+
+export type HandoffView = { phaseId: string; phase: number; head: string; date: string; handoff: string };
+
+// Handoffs for the current phase: its declared dependencies first (in
+// declared order), then the last completed phase. Inclusion stops at the
+// total byte limit; omitted phases are named, never truncated silently.
+export function handoffsFor(run: Run): { handoffs: HandoffView[]; omitted: string[]; totalBytes: number } {
+  const wanted = [...(dependsOnOf(run)[run.phase - 1] ?? [])];
+  const last = run.commits.at(-1);
+  if (last) {
+    const lastId = last.phaseId ?? String(last.phase);
+    if (!wanted.some(id => id.toLowerCase() === lastId.toLowerCase())) wanted.push(lastId);
+  }
+  const byId = new Map(run.commits.map(c => [(c.phaseId ?? String(c.phase)).toLowerCase(), c]));
+  const included: HandoffView[] = [];
+  const omitted: string[] = [];
+  let totalBytes = 0;
+  for (const id of wanted) {
+    const receipt = byId.get(id.toLowerCase());
+    if (!receipt) { omitted.push(id); continue; }
+    const bytes = Buffer.byteLength(receipt.handoff);
+    if (totalBytes + bytes > HANDOFF_TOTAL_LIMIT) { omitted.push(receipt.phaseId ?? String(receipt.phase)); continue; }
+    totalBytes += bytes;
+    included.push({ phaseId: receipt.phaseId ?? String(receipt.phase), phase: receipt.phase, head: receipt.head, date: receipt.date, handoff: receipt.handoff });
+  }
+  included.sort((a, b) => a.phase - b.phase);
+  return { handoffs: included, omitted, totalBytes };
 }
 
 function repair(run: Run, feedback: string): Run {
@@ -257,6 +309,10 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
   if (data.type === 'init') {
     if (prior && !finished(prior)) throw new Error('Active run: use next or status');
     const adaptive = 'mode' in data;
+    if (adaptive) {
+      const initKinds = 'kinds' in data ? data.kinds : undefined;
+      if (initKinds?.some(k => k !== 'change')) throw new Error('Adaptive phases must be change phases; evidence and gate kinds are legacy-only');
+    }
     return {
       ticket, input: data, head: data.head, phase: 1, attempt: 0, stage: 'ready', commits: [], extensions: [],
       mode: adaptive ? 'adaptive' : 'legacy',
@@ -270,6 +326,11 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
   switch (data.type) {
     case 'claim': {
       if (run.stage !== 'ready') break;
+      const claimKind = currentKind(run);
+      if (claimKind === 'gate') throw new Error(`Gate phase ${currentPhaseId(run)} cannot be claimed; it waits for an explicit user decision (await-user)`);
+      if (run.mode === 'adaptive' && claimKind !== 'change') throw new Error('Adaptive phases must be change phases; evidence and gate kinds are legacy-only');
+      if (claimKind === 'evidence' && run.mode === 'legacy' && data.scope.length) throw new Error('Evidence phase claim must take no files; the tree must stay unchanged');
+      if (claimKind === 'change' && run.mode === 'legacy' && !data.scope.length) throw new Error('Change phase claim requires at least one file');
       if (run.mode === 'adaptive') {
         if (!('v' in data)) throw new Error('Adaptive run requires a version 1 claim');
         adaptiveClaimCheck(run, data);
@@ -423,6 +484,7 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
     }
     case 'extend': {
       if (run.mode === 'adaptive') throw new Error('Extend is refused in adaptive mode; the manifest fixes the scope - use amend to revise the manifest');
+      if (currentKind(run) !== 'change') throw new Error(`Extend applies only to change phases; this ${currentKind(run)} phase has no file scope to widen`);
       if (!['ready', 'working'].includes(run.stage)) break;
       const overlap = run.scope ? data.added.filter(f => run.scope!.includes(f)) : [];
       if (overlap.length) throw new Error(`Extend may only add files; already in scope: ${overlap.join(', ')}`);
@@ -446,8 +508,13 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
         }
       }
       if (data.count <= completed) throw new Error('Amendment leaves no pending phase to run');
+      const amendKinds = 'kinds' in data ? data.kinds : undefined;
+      if (amendKinds && (amendKinds.length !== data.count || !data.dependsOn || data.dependsOn.length !== data.count)) {
+        throw new Error('Amendment kinds and dependencies do not match its count');
+      }
       const input = { ...run.input, digest: data.newDigest, count: data.count, plan: data.plan, spec: data.spec,
         phaseIds: data.phaseIds, sectionDigests: data.sectionDigests,
+        ...(amendKinds ? { kinds: amendKinds, dependsOn: data.dependsOn } : {}),
         ...('manifests' in data ? { manifests: data.manifests, contract: data.contract } : {}) } as Run['input'];
       const pointerId = data.phaseIds[completed];
       const currentId = oldIds[run.phase - 1];
@@ -469,12 +536,21 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
             tasks: [], findings: [], decisions: [], lastClaim: undefined,
             tree: undefined, paused: false, lastRejection: undefined };
         }
+        // A kind flip of the current pending phase invalidates its claimed
+        // scope (empty for evidence, files for change); attempts are kept.
+        const newKinds = amendKinds ?? phaseKindsOf(run);
+        if (newKinds[completed] !== phaseKindsOf(run)[run.phase - 1]) return { ...repaired, input, scope: undefined };
         return { ...repaired, input };
       }
       return { ...run, input };
     }
     case 'submit': {
       if (run.stage !== 'working') break;
+      if (currentKind(run) === 'evidence') {
+        if (data.files.length) throw new Error('Evidence phase submission must carry no files; the tree must stay unchanged');
+      } else if (run.mode === 'legacy' && !data.files.length) {
+        throw new Error('Change phase submission requires at least one changed file');
+      }
       if (data.files.some(file => !run.scope?.includes(file))) throw new Error('File outside scope');
       if (run.mode === 'adaptive') {
         if (run.running) throw new Error('Checkpoint the running task before submitting');
@@ -559,15 +635,34 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
     }
     case 'seal':
       if (run.stage !== 'approved') break;
+      if (currentKind(run) !== 'change') throw new Error(`${currentKind(run)} phases do not seal or commit; record the receipt instead`);
       if (run.mode === 'adaptive' && isHeld(run)) throw new Error('Resolve the hold before sealing');
       return { ...run, stage: 'committing' };
     case 'record': {
-      if (run.stage !== 'committing' || !run.candidate) break;
+      const recordKind = 'kind' in data ? data.kind : undefined;
       const done = run.phase === run.input.count;
-      const receipt = { phase: run.phase, phaseId: currentPhaseId(run), head: data.head, date, handoff: run.candidate.handoff };
-      return { input: run.input, ticket, stage: done ? 'complete' : 'ready', head: data.head,
+      const advance = (receipt: Run['commits'][number]): Run => ({ input: run.input, ticket, stage: done ? 'complete' : 'ready', head: data.head,
         phase: done ? run.phase : run.phase + 1, attempt: 0, commits: [...run.commits, receipt], extensions: [],
-        mode: run.mode, tasks: [], findings: [], decisions: [], counters: { ...ZERO }, writers: [], ops: {} };
+        mode: run.mode, tasks: [], findings: [], decisions: [], counters: { ...ZERO }, writers: [], ops: {} });
+      if (currentKind(run) === 'gate') {
+        if (run.stage !== 'ready') break;
+        if (recordKind !== 'gate' || !('approved' in data) || data.approved !== true) {
+          throw new Error('Gate record requires explicit user approval (approved: true); a denied gate never advances');
+        }
+        if (data.head !== run.head) throw new Error('Gate receipt HEAD does not match the recorded HEAD');
+        return advance({ phase: run.phase, phaseId: currentPhaseId(run), head: data.head, date,
+          handoff: data.decision, kind: 'gate', decision: data.decision, approvedBy: data.approvedBy });
+      }
+      if (currentKind(run) === 'evidence') {
+        if (run.stage !== 'approved' || !run.candidate) break;
+        if (recordKind !== 'evidence') throw new Error('Evidence record requires an evidence receipt on the checked HEAD');
+        if (data.head !== run.head) throw new Error('Evidence receipt HEAD does not match the checked HEAD; the HEAD chain would break');
+        return advance({ phase: run.phase, phaseId: currentPhaseId(run), head: data.head, date,
+          handoff: run.candidate.handoff, kind: 'evidence', report: run.review?.report.summary });
+      }
+      if (run.stage !== 'committing' || !run.candidate) break;
+      if (recordKind !== undefined) throw new Error('Change phase record takes no kind; evidence and gate receipts belong to their phases');
+      return advance({ phase: run.phase, phaseId: currentPhaseId(run), head: data.head, date, handoff: run.candidate.handoff });
     }
     case 'abandon': return { ...run, stage: 'abandoned', feedback: data.reason };
   }

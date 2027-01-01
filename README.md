@@ -36,6 +36,8 @@ node /absolute/path/to/looper/scripts/cli/looper.ts next
 
 A single claim authorizes an explicit file scope. The parent delegates the work and verification to different agents. The controller checks Git state against the claimed paths, records bounded evidence, seals the reviewed staged tree and accepts only a single direct commit with that tree. It never runs commands from Markdown, stages the user's index, makes a commit or pushes. The parent remains responsible for running the right checks, reviewing their results and making the local commit.
 
+A phase may instead declare `Kind: evidence` (a read-only probe or external check on the unchanged tree, receipted at the checked HEAD with no commit) or `Kind: gate` (stops for an explicit user approval in both review policies, receipted with the decision text and date), and may declare `Depends on:` earlier phases whose handoffs (up to 8 KiB each) `next` returns alongside the last phase's.
+
 An approved plan may instead opt into **adaptive execution** with `init --adaptive`: each phase carries one strict `looper-phase` manifest (objectives, checks, limits), and the single writer checkpoints a bounded task graph through claim-fenced, idempotent task commands while the parent keeps lifecycle, decisions and Git. Legacy plans are unchanged and mixed or malformed manifests fail closed. See [the workflow reference](references/workflow.md#adaptive-mode-protocol-v1).
 
 The private worktree ledger lives at `<git-dir>/looper-skill-v1.sqlite`. It is not committed or synced. Use trusted repositories, hooks and agents. This is coordination, not a sandbox or independent proof that an agent ran a test.

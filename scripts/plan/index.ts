@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { text } from '../evidence/index.ts';
-import { comparePhaseIds, manifestJson, parsePhaseId, type Manifest } from '../protocol/index.ts';
+import { comparePhaseIds, manifestJson, parsePhaseId, PHASE_KINDS, type Manifest, type PhaseKind } from '../protocol/index.ts';
 
 // `id` is the stable heading ID (`0`, `2R`, `11b`); document order is the
 // execution order. `position` (and its legacy alias `number`) is the 1-based
 // internal index only.
-export type Phase = { id: string; position: number; number: number; title: string; start: number; end: number; verification: number; manifest?: Manifest };
+export type Phase = { id: string; position: number; number: number; title: string; start: number; end: number; verification: number; kind: PhaseKind; dependsOn: string[]; manifest?: Manifest };
 
 // Identity of each phase section's exact lines, used to pin completed phases
 // against plan amendments (`amend`).
@@ -16,7 +16,7 @@ export function sectionDigests(source: string, list: Phase[]): string[] {
   return list.map(p => createHash('sha256').update(lines.slice(p.start - 1, p.end).join('\n')).digest('hex'));
 }
 
-type FieldName = 'locked at' | 'verification' | 'status';
+type FieldName = 'locked at' | 'verification' | 'status' | 'kind' | 'depends on';
 
 // Strip optional indentation, a list mark, and bold/code marks around a field
 // name; the colon may sit inside or outside those marks. A field name that
@@ -29,7 +29,7 @@ function fieldLine(line: string): { name: FieldName; value: string } | undefined
     if (!open) break;
     rest = rest.slice(open[0].length);
   }
-  const named = /^(locked\s+at|verification|status)(?![a-z])/i.exec(rest);
+  const named = /^(locked\s+at|verification|depends\s+on|status|kind)(?![a-z])/i.exec(rest);
   if (!named) return undefined;
   const name = named[1].toLowerCase().replace(/\s+/g, ' ') as FieldName;
   let value = rest.slice(named[0].length);
@@ -65,6 +65,8 @@ export function phases(source: string): Phase[] {
   let fence = '';
   let manifestLines: string[] | undefined;
   let current: Phase | undefined;
+  let kindSeen = false;
+  let dependsSeen = false;
   for (const [i, line] of lines.entries()) {
     if (fence) {
       if (line.trim().startsWith(fence) && [...line.trim()].every(c => c === fence[0])) {
@@ -120,8 +122,38 @@ export function phases(source: string): Phase[] {
         throw new Error(`Phase order goes backward at line ${i + 1}: Phase ${parsed.id} may not follow Phase ${previous.id}; document order is execution order`);
       }
       const position = result.length + 1;
-      current = { id: parsed.id, position, number: position, title, start: i + 1, end: lines.length, verification: 0 };
+      current = { id: parsed.id, position, number: position, title, start: i + 1, end: lines.length, verification: 0, kind: 'change', dependsOn: [] };
+      kindSeen = false;
+      dependsSeen = false;
       result.push(current);
+    } else if (current && field?.name === 'kind') {
+      const where2 = `Phase ${current.id} \u2014 ${current.title}`;
+      if (kindSeen) throw new Error(`${where2} has more than one Kind field (second at line ${i + 1}); expected at most one`);
+      kindSeen = true;
+      const value = field.value.replace(/[. ,;]+$/, '').trim();
+      const token = value.split(/\s+/)[0]?.toLowerCase() ?? '';
+      if (!(PHASE_KINDS as readonly string[]).includes(token)) {
+        throw new Error(`Invalid Kind ${JSON.stringify(value.slice(0, 60))} in ${where2} at line ${i + 1}; expected change, evidence or gate`);
+      }
+      current.kind = token as PhaseKind;
+    } else if (current && field?.name === 'depends on') {
+      const where2 = `Phase ${current.id} \u2014 ${current.title}`;
+      const raw = field.value.trim().replace(/[. ;]+$/, '');
+      // Prose lines such as "Depends on: Phase 1 interface defaults" stay prose
+      // for older plans; a value starting with a phase id is a formal
+      // declaration and is validated strictly below.
+      if (/^\d/.test(raw)) {
+        if (dependsSeen) throw new Error(`${where2} has more than one Depends on field (second at line ${i + 1}); expected at most one`);
+        dependsSeen = true;
+        if (!/^\d+[A-Za-z]{0,2}(?:[\s,;]+\d+[A-Za-z]{0,2})*$/.test(raw)) {
+          throw new Error(`Malformed Depends on value ${JSON.stringify(raw.slice(0, 80))} in ${where2} at line ${i + 1}; expected comma-separated earlier phase ids, e.g. Depends on: 1, 3`);
+        }
+        const deps = raw.split(/[\s,;]+/).filter(Boolean).map(token => parsePhaseId(token)!.id);
+        if (new Set(deps.map(d => d.toLowerCase())).size !== deps.length) {
+          throw new Error(`Duplicate dependency in ${where2} at line ${i + 1}: Depends on lists each phase once`);
+        }
+        current.dependsOn = deps;
+      }
     } else if (current && (field?.name === 'verification' || /^ {0,3}#{3,6}\s+(?:\*\*|__|`)?\s*Verification\b/i.test(line))) {
       if (current.verification) {
         throw new Error(`Phase ${current.id} \u2014 ${current.title} has more than one Verification field (second at line ${i + 1}); expected exactly one per phase`);
@@ -135,6 +167,17 @@ export function phases(source: string): Phase[] {
   const missing = result.find(p => !p.verification);
   if (missing) {
     throw new Error(`Phase ${missing.id} \u2014 ${missing.title} is missing a Verification field (expected exactly one Verification:, ### Verification, or list/bold/code form per phase)`);
+  }
+  for (const [index, phase] of result.entries()) {
+    for (const dep of phase.dependsOn) {
+      const at = result.findIndex(p => p.id.toLowerCase() === dep.toLowerCase());
+      if (at < 0) {
+        throw new Error(`Phase ${phase.id} \u2014 ${phase.title} Depends on unknown phase ${dep}; dependencies must name earlier phases in this plan`);
+      }
+      if (at >= index) {
+        throw new Error(`Phase ${phase.id} \u2014 ${phase.title} Depends on later phase ${dep}; a phase may depend only on earlier phases`);
+      }
+    }
   }
   return result;
 }
