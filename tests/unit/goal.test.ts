@@ -1262,6 +1262,67 @@ describe("daemon goal preview", () => {
     });
     expect(reordered.contract.contentDigest).toBe(preview.contentDigest);
   });
+
+  test("rejects mixed YAML/plain sources directly without silently dropping inline fields", () => {
+    const yamlOnly = previewGoal({
+      projectPath: PROJECT_ROOT,
+      source: { kind: "yaml", content: YAML_CONTRACT },
+    }, FACTS);
+    const plainOnly = previewGoal(previewParams(), FACTS);
+    expect(confirmGoalStart(confirmParams(yamlOnly.contentDigest, {
+      source: { kind: "yaml", content: YAML_CONTRACT },
+    }), FACTS).contract.contentDigest).toBe(yamlOnly.contentDigest);
+    expect(confirmGoalStart(confirmParams(plainOnly.contentDigest), FACTS)
+      .contract.contentDigest).toBe(plainOnly.contentDigest);
+
+    const inlineCanary = "inline-must-not-be-dropped";
+    const mixedFields: ReadonlyArray<readonly [string, unknown]> = [
+      ["goal", inlineCanary],
+      ["model", { provider: "inline", model: "inline-model" }],
+      ["checks", [{ id: "inline", argv: ["true"], timeoutMs: 1000 }]],
+      ["acceptance", [{ id: "A9", statement: "Inline only" }]],
+      ["review", { path: "independent" }],
+      ["policy", { mode: "goal", delivery: "local" }],
+      ["limits", { ...LIMITS, maxAttempts: 99 }],
+      ["maxAttempts", 99],
+      ["maxIterations", 99],
+      ["maxToolCalls", 99],
+      ["maxDurationMs", 99],
+      ["maxCostMicros", 99],
+      ["max_attempts", 99],
+      ["max_iterations", 99],
+      ["max_tool_calls", 99],
+      ["max_duration_ms", 99],
+      ["max_cost_micros", 99],
+    ];
+    for (const [field, value] of mixedFields) {
+      const source = { kind: "yaml", content: YAML_CONTRACT, [field]: value };
+      expect(previewReason(() => previewGoal(previewParams({ source }), FACTS)), field)
+        .toBe("INVALID_CONTRACT");
+      expect(previewReason(() => confirmGoalStart(
+        confirmParams(yamlOnly.contentDigest, { source }),
+        FACTS,
+      )), field).toBe("INVALID_CONTRACT");
+    }
+    const mixedGoal = previewError(() => previewGoal(previewParams({
+      source: { kind: "yaml", content: YAML_CONTRACT, goal: inlineCanary },
+    }), FACTS));
+    expect(mixedGoal.reason).toBe("INVALID_CONTRACT");
+    expect(mixedGoal.message).not.toContain(inlineCanary);
+
+    for (const source of [
+      plainSource({ content: YAML_CONTRACT }),
+      plainSource({ content: "" }),
+      plainSource({ surprise: "x" }),
+    ]) {
+      expect(previewReason(() => previewGoal(previewParams({ source }), FACTS)))
+        .toBe("INVALID_CONTRACT");
+      expect(previewReason(() => confirmGoalStart(
+        confirmParams(plainOnly.contentDigest, { source }),
+        FACTS,
+      ))).toBe("INVALID_CONTRACT");
+    }
+  });
 });
 
 describe("M0 configuration compatibility", () => {

@@ -631,7 +631,7 @@ describe("checkpoint capture, restore safety and persistence", () => {
     expect(String((failure as Error).message)).not.toContain(opaque);
   });
 
-  test("R4: candidate capture inventories ignored paths and can require the authorized base head", async () => {
+  test("R4: candidate capture digests ignored paths and can require the authorized base head", async () => {
     const fixture = makeFixture({
       initialFiles: {
         ".gitignore": "ignored-input.txt\n",
@@ -640,18 +640,45 @@ describe("checkpoint capture, restore safety and persistence", () => {
     });
     const prepared = await prepareAttempt(fixture);
     const { home, store, workspaceId, worktreePath, setup } = prepared;
+    const ignoredDigestOf = (paths: readonly string[]): string => sha256(Buffer.from(
+      paths.length === 0
+        ? "empty\u0000"
+        : `non-empty\u0000${[...paths].sort().map((path) => `${path}\u0000`).join("")}`,
+      "utf8",
+    ));
     writeFileSync(join(worktreePath, "ignored-input.txt"), "ignored\n");
     writeFileSync(join(worktreePath, "visible.txt"), "visible\n");
     const workspace = store.getWorkspace(workspaceId)!;
     const state = await captureCandidateState(home.home, workspace);
-    expect(state.ignoredPaths).toEqual(["ignored-input.txt"]);
+    expect(state.ignoredDigest).toBe(ignoredDigestOf(["ignored-input.txt"]));
+    expect(state.ignoredDigest).toMatch(/^[0-9a-f]{64}$/);
     expect(state.headSha).toBe(setup.contract.baseSha);
     expect(state.changed).toBe(true);
     const baseExact = await captureCandidateState(home.home, workspace, {
       requireBaseHead: true,
     });
     expect(baseExact.headSha).toBe(setup.contract.baseSha);
-    expect(baseExact.ignoredPaths).toEqual(["ignored-input.txt"]);
+    expect(baseExact.ignoredDigest).toBe(state.ignoredDigest);
+
+    // Removing the ignored file changes the digest to the empty marker;
+    // restoring it restores the exact digest.
+    unlinkSync(join(worktreePath, "ignored-input.txt"));
+    const withoutIgnored = await captureCandidateState(home.home, workspace);
+    expect(withoutIgnored.ignoredDigest).toBe(ignoredDigestOf([]));
+    expect(withoutIgnored.ignoredDigest).not.toBe(state.ignoredDigest);
+
+    // An ignored symlink naming the same path is inventoried as that path
+    // only: its target directory is never traversed into the inventory.
+    const outsideIgnored = join(fixture.root, "outside-ignored-target");
+    mkdirSync(outsideIgnored);
+    writeFileSync(join(outsideIgnored, "secret.txt"), "secret\n");
+    symlinkSync(outsideIgnored, join(worktreePath, "ignored-input.txt"));
+    const viaSymlink = await captureCandidateState(home.home, workspace);
+    expect(viaSymlink.ignoredDigest).toBe(ignoredDigestOf(["ignored-input.txt"]));
+    unlinkSync(join(worktreePath, "ignored-input.txt"));
+    writeFileSync(join(worktreePath, "ignored-input.txt"), "ignored\n");
+    const restored = await captureCandidateState(home.home, workspace);
+    expect(restored.ignoredDigest).toBe(state.ignoredDigest);
 
     writeFileSync(join(worktreePath, "tracked.txt"), "worker change\n");
     await runGitChecked({
@@ -667,6 +694,44 @@ describe("checkpoint capture, restore safety and persistence", () => {
       requireBaseHead: true,
     })).rejects.toMatchObject({ reason: "WORKSPACE_MISMATCH" });
   });
+
+  test("R4 regression: candidate capture digests a large ignored tree beyond the old path cap", async () => {
+    const fixture = makeFixture({
+      initialFiles: {
+        ".gitignore": "ignored-tree/\n",
+        "tracked.txt": "base\n",
+      },
+    });
+    const prepared = await prepareAttempt(fixture);
+    const { home, store, workspaceId, worktreePath } = prepared;
+    const ignoredDir = join(worktreePath, "ignored-tree");
+    mkdirSync(ignoredDir);
+    for (let index = 0; index < 4200; index += 1) {
+      writeFileSync(
+        join(ignoredDir, `file-${String(index).padStart(4, "0")}.txt`),
+        "x\n",
+      );
+    }
+    const workspace = store.getWorkspace(workspaceId)!;
+    // requireBaseHead is the capture verification performs before checks:
+    // a large ignored tree must yield a stable digest there, not block.
+    const state = await captureCandidateState(home.home, workspace, {
+      requireBaseHead: true,
+    });
+    expect(state.ignoredDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(state.ignoredDigest).not.toBe(sha256(Buffer.from("empty\u0000", "utf8")));
+    const again = await captureCandidateState(home.home, workspace, {
+      requireBaseHead: true,
+    });
+    expect(again.ignoredDigest).toBe(state.ignoredDigest);
+    const extraPath = join(ignoredDir, "file-extra.txt");
+    writeFileSync(extraPath, "x\n");
+    const withExtra = await captureCandidateState(home.home, workspace);
+    expect(withExtra.ignoredDigest).not.toBe(state.ignoredDigest);
+    unlinkSync(extraPath);
+    const restored = await captureCandidateState(home.home, workspace);
+    expect(restored.ignoredDigest).toBe(state.ignoredDigest);
+  }, 30_000);
 
   test("keeps partial-clone Git operations offline and rejects unrepresentable pathnames", async () => {
     const fixture = makeFixture({ initialFiles: { "partial.txt": "partial content\n" } });

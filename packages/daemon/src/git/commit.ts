@@ -8,7 +8,7 @@ import {
   GitCommandError, createSafeGitEnv, runGit, runGitChecked,
 } from "./command.js";
 import {
-  SnapshotError, captureWorkspaceSnapshot, listIgnoredPaths,
+  SnapshotError, captureWorkspaceSnapshot, ignoredPathsDigest,
   type WorkspaceSnapshot,
 } from "./snapshot.js";
 import {
@@ -75,8 +75,12 @@ export interface CandidateState {
   readonly snapshotDigest: string;
   readonly changed: boolean;
   readonly snapshot: WorkspaceSnapshot;
-  /** Ignored paths present in the worktree; never part of the deliverable tree. */
-  readonly ignoredPaths: readonly string[];
+  /**
+   * Deterministic digest of the complete ignored inventory present in the
+   * worktree; never part of the deliverable tree and never enumerated, so
+   * large ignored trees (for example `node_modules`) cannot block capture.
+   */
+  readonly ignoredDigest: string;
 }
 
 export interface CommitVerifiedTreeInput {
@@ -471,9 +475,9 @@ export async function captureCandidateState(
     } catch (error) {
       throw commitError(error, "Unsafe verification directory");
     }
-    let ignoredPaths: readonly string[];
+    let ignoredDigest: string;
     try {
-      ignoredPaths = await listIgnoredPaths(workspace.worktreePath);
+      ignoredDigest = await ignoredPathsDigest(workspace.worktreePath);
     } catch (error) {
       throw commitError(error, "Failed to list ignored worktree paths");
     }
@@ -501,7 +505,7 @@ export async function captureCandidateState(
       snapshotDigest: candidateSnapshotDigest(snapshot),
       changed: subjectDigest !== baseTreeSha,
       snapshot,
-      ignoredPaths,
+      ignoredDigest,
     });
   } catch (error) {
     throw commitError(error, "Failed to capture the candidate state");

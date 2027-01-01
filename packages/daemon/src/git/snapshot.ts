@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync,
 } from "node:fs";
 import { isAbsolute, join, parse, resolve } from "node:path";
 import { redactText } from "../redaction.js";
 import {
-  GitCommandError, runGit, runGitChecked,
+  DEFAULT_GIT_TIMEOUT_MS, GitCommandError, MAX_GIT_CAPTURE_BYTES, runGit, runGitChecked,
   type GitResult, type RunGitOptions,
 } from "./command.js";
 import { resolveRepository } from "./workspace.js";
@@ -463,29 +464,60 @@ async function readIndex(
 }
 
 /**
- * Lists worker-visible ignored paths (files matched by ignore rules and not
- * tracked) without following symlinks. Check binding uses this inventory to
- * prove a candidate is verified on its deliverable tree alone: ignored
- * inputs are never materialized into a check copy and any change to the
- * ignored set between guards changes the candidate identity.
+ * Digests the complete worker-visible ignored inventory (files matched by
+ * ignore rules and not tracked) without following symlinks or enumerating
+ * the paths into candidate state. Check binding uses this digest to prove
+ * a candidate is verified on its deliverable tree alone: ignored inputs
+ * are never materialized into a check copy and any change to the ignored
+ * set between guards changes the candidate identity.
+ *
+ * The inventory is bounded by the Git capture byte limit rather than a
+ * path count, so a normal ignored tree (for example a populated
+ * `node_modules`) digests instead of blocking verification. Output beyond
+ * that generous bound, truncation, invalid UTF-8 and invalid relative
+ * paths all fail closed. The digest hashes the sorted, deduplicated
+ * NUL-delimited relative paths behind an explicit empty/non-empty marker,
+ * so the empty inventory has a stable digest distinct from any
+ * non-empty one.
  */
-export async function listIgnoredPaths(worktreePathInput: string): Promise<readonly string[]> {
+export async function ignoredPathsDigest(worktreePathInput: string): Promise<string> {
   const worktreePath = validateWorktreePath(worktreePathInput);
-  const result = await snapshotGit({
-    cwd: worktreePath,
-    args: ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
-    redactOutput: false,
-  });
-  if (result.exitCode !== 0) {
+  let result: GitResult;
+  try {
+    result = await snapshotGit({
+      cwd: worktreePath,
+      args: ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+      redactOutput: false,
+      maxOutputBytes: MAX_GIT_CAPTURE_BYTES,
+      timeoutMs: DEFAULT_GIT_TIMEOUT_MS,
+    });
+  } catch (error) {
+    if (error instanceof GitCommandError && error.code === "OUTPUT_LIMIT") {
+      throw new SnapshotError(
+        "TOO_MANY_PATHS",
+        "Too many ignored workspace paths",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
+  if (result.exitCode !== 0 || result.truncated) {
     throw new SnapshotError("GIT_FAILED", "Failed to list ignored workspace paths");
   }
   const tokens = result.stdout.split("\0");
   if (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
-  if (tokens.length > MAX_SNAPSHOT_STATUS_PATHS) {
-    throw new SnapshotError("TOO_MANY_PATHS", "Too many ignored workspace paths");
+  const paths = sortedUnique(tokens.map((token) => validateRelativePath(token)));
+  const hash = createHash("sha256");
+  if (paths.length === 0) {
+    hash.update("empty\0", "utf8");
+  } else {
+    hash.update("non-empty\0", "utf8");
+    for (const path of paths) {
+      hash.update(path, "utf8");
+      hash.update("\0", "utf8");
+    }
   }
-  const paths = tokens.map((token) => validateRelativePath(token));
-  return sortedUnique(paths);
+  return hash.digest("hex");
 }
 
 /**

@@ -1224,8 +1224,7 @@ function candidateMatches(baseline: CandidateState, state: CandidateState): bool
     state.snapshotDigest === baseline.snapshotDigest &&
     state.headSha === baseline.headSha &&
     state.branchRef === baseline.branchRef &&
-    state.ignoredPaths.length === baseline.ignoredPaths.length &&
-    state.ignoredPaths.every((path, index) => path === baseline.ignoredPaths[index]);
+    state.ignoredDigest === baseline.ignoredDigest;
 }
 
 function targetCheckIdsFor(input: VerifyCandidateInput, contract: GoalContract): readonly string[] {

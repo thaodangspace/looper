@@ -26,6 +26,7 @@ const TOP_LEVEL_YAML_KEYS = [
   "goal", "acceptance", "checks", "review", "policy", "model", "limits",
 ] as const;
 const PLAIN_KEYS = ["kind", ...TOP_LEVEL_YAML_KEYS] as const;
+const YAML_SOURCE_KEYS = ["kind", "content"] as const;
 
 export type PreviewFailureReason =
   | ContractValidationReason
@@ -147,6 +148,9 @@ function mapYamlContract(value: unknown): Record<string, unknown> {
 }
 
 function mapPlainSource(source: Record<string, unknown>): Record<string, unknown> {
+  // A plain source is inline fields only: raw YAML content is a mixed
+  // source, never silently ignored.
+  if (Object.hasOwn(source, "content")) reject("INVALID_CONTRACT");
   assertKnownKeys(source, PLAIN_KEYS);
   const mapped: Record<string, unknown> = {};
   for (const key of TOP_LEVEL_YAML_KEYS) {
@@ -162,6 +166,10 @@ function mapSource(source: unknown): {
   if (!isRecord(source)) reject("INVALID_CONTRACT");
   if (source.kind === "plain") return { kind: "plain", fields: mapPlainSource(source) };
   if (source.kind === "yaml") {
+    // A YAML source is the document only: any inline goal/model/checks/
+    // limits/... field beside it is a mixed source and must be rejected,
+    // never silently dropped in favor of the YAML document.
+    assertKnownKeys(source, YAML_SOURCE_KEYS);
     if (typeof source.content !== "string") reject("INVALID_CONTRACT");
     if (Buffer.byteLength(source.content, "utf8") > MAX_CONTRACT_BYTES) {
       reject("CONTRACT_TOO_LARGE");
