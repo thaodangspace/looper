@@ -1,12 +1,18 @@
 # M1 first loop evidence
 
-Status: **M1 sign-off blocked by security review.** Candidate
-`98dc09eea5f4bb0d878017ca3923d0a7c9ab9585` passed the existing offline suites
-on 2026-12-31, but an independent offline probe confirmed that the effective
-model endpoint can differ from the confirmed endpoint. **Do not use real
-credentials or run live acceptance on this candidate.** A1.5 is pending, not
-authorized or run. Level 0 only; self-hosting NOT EVALUATED. The review
-findings below take precedence over the provisional test coverage tables.
+Status: **M1 remediation requalified offline and independently reviewed; live
+acceptance A1.5 remains pending and unauthorized.** Candidate
+`47e03d92df3c44b824353126498bff5a313379d0` (2027-01-01) passed the clean
+detached offline qualification (248 offline tests, 0 skipped) after all nine
+review findings against the blocked pre-remediation candidate `98dc09e` were
+remediated in phases R1–R4 and two post-review Medium findings were fixed. The
+independent read-only review confirmed all nine findings closed on enforced
+paths with no new critical/high issues, and the focused re-review confirmed
+both Medium findings closed with only two Low test-coverage notes. **Do not
+use real credentials or run live acceptance on any candidate without separate
+explicit authorization.** A1.5 is pending, not authorized or run. Level 0
+only; self-hosting NOT EVALUATED. Historical sections recorded for the blocked
+candidate remain below for audit.
 
 No live provider, model account, real credential, user Pi home, external
 network, service installation, remote publication, self-hosting or soak was
@@ -14,6 +20,10 @@ used. Offline fixtures use disposable homes, local Git repositories and
 synthetic loopback HTTP servers only.
 
 ## Clean candidate results
+
+> Historical record for the blocked pre-remediation candidate `98dc09e`.
+> Superseded by the remediation candidate results below; do not use `98dc09e`
+> for live acceptance.
 
 The Pi plan-runner parent verified the exact SHA above in an independent
 `git clone --no-local --no-checkout` detached at that commit, with origin
@@ -52,6 +62,52 @@ Temporary external logs in `/private/tmp/lm1.gnwFNX/`:
 `negative.log` `46a56ed3e0a85714773d755aa84a361bb6046a4cb340e9f81a495fc2344f4811`,
 `model-resolution.log` `b4c61c628c0e0ffa7cd549618b72dbfcc30f664199e20b2b5dbeae6322296615`.
 
+## Remediation candidate results (2027-01-01)
+
+Candidate `47e03d92df3c44b824353126498bff5a313379d0` was verified by the parent
+in an independent `git clone --no-local --no-checkout` detached at that commit,
+with origin removed, no alternates, no initial `node_modules` or `dist`, and
+empty Git status before and after. The source tree and the pending R4 lock line
+were not test inputs. Environment: macOS 27.0.1 (build 26A434) arm64, Node
+v24.22.1, pnpm 10.33.2, TypeScript 6.0.3, `@types/node` 24.19.5, Vitest 4.1.12,
+Git 2.54.0 (Apple Git-157), SQLite 3.54.1, Pi SDK 1.12.0 in `@looper/worker`
+only. The verifier used `env -i` with disposable HOME, TMPDIR, Looper home and
+Pi directories, disabled global/system Git configuration and package lifecycle
+scripts, and the local offline pnpm store. Timings are `/usr/bin/time -p` wall
+seconds, 2027-01-01 05:11:16–05:13:41 UTC.
+
+| Command | Wall | Result |
+|---|---:|---|
+| `pnpm install --frozen-lockfile --offline --ignore-scripts` | 1.25 s | 168 reused, 0 downloaded |
+| `pnpm build` | 15.87 s | Clean build and manifest |
+| `pnpm typecheck` | 15.46 s | Strict checks passed |
+| `pnpm test` | 0.83 s | 58 passed, 5 files |
+| `pnpm test:simulation` | 0.76 s | 11 passed, 2 files |
+| `pnpm test:integration` | 74.31 s | 144 passed, 8 files |
+| `pnpm test:chaos` | 36.40 s | 35 passed, 4 files |
+
+All seven commands exited 0; **248 offline tests passed, 0 skipped**. As in M0,
+pnpm warned it could not link `looper` before `packages/cli/dist/main.js`
+existed. The parent verified the executable and all eight package entries and
+declarations after building. In a separate empty environment `env -u
+LOOPER_LIVE pnpm test:e2e` exited 1: five synthetic guards passed and the live
+case refused with `LIVE_CONSENT_REQUIRED`. This is not live evidence.
+
+SHA-256: `pnpm-lock.yaml`
+`12287664ffd53327ba74b20784596cb84f3c08a2d4f6b2d08ab18c5be7f50c76`;
+`packages/cli/dist/build-manifest.json`
+`3907f07d1622453b147a1272146d973067b5e72f15b7ba43c583c6db8b0714e9`.
+Temporary external logs in `/private/tmp/lm1.TT1jom/`:
+`qualification.log` `ae472f6c0c2c3c0ffe818d1eef1071517a890e452730bc4c54af6636fb7e3bce`,
+`negative.log` `f242dbd41cedc2f58431c509f0981de6a985a14f82ef8159a23ad423c8815969`.
+
+Superseded first remediation candidate
+`714426b8305c76b6f40ca05fdb1cb03b249d5c4a` passed the same procedure (246
+offline tests, 0 skipped; logs `/private/tmp/lm1.MDUjJS/` `qualification.log`
+`83f64252c3a8645afa98044de45d3bcd1e1eadc4dd8b751a516850c92eeaeffa`,
+`negative.log` `df66d6156910cf60cb22152ed9b50f62fa5e86749edeb310a2f75fe423dec19e`)
+before the two Medium review findings were fixed in `47e03d9`.
+
 ## Blocking review and outstanding regressions
 
 An independent read-only reviewer inspected candidate source, tests and the
@@ -81,6 +137,36 @@ validation and worker pricing checks, but `runtime.getError()` became truthy and
 check that error before using the model. No prompt or provider request was
 sent. This demonstrates endpoint selection, not transmission of credentials.
 
+### Remediation, independent review and re-review (2027-01-01)
+
+The nine findings were remediated in four scoped phases plus one post-review
+fix, each with a fresh implementer, independent parent verification in scrubbed
+environments and a scoped commit (the parent run ledger recorded a provisional
+base, path digest and gate counts per phase):
+
+| Phase | Commit | Scope and evidence |
+|---|---|---|
+| Remediation plan | `f4314cc0d32e0e0e8280c59a6ab52df290993a2e` | Scoped R1–R4 plan and regression requirements; no code. |
+| R1 provider binding | `f57bb493a22ff94a027a21051e9421b349bcc76f` | Strict non-secret `WorkerExecutionBinding`; full catalog validation on daemon and worker; cached-resource recheck; sanitized private snapshot passed to Pi `ModelRuntime`; auth/endpoint/effective-model verification; binding on writer and reviewer forks. Gate: build + 75 tests / 5 files; chaos 26; parent drift probe `/tmp/plan-run-first-loop-r1-probe.mjs` (blocked sockets: control one loopback call, `invalid`/`providerHeaders`/`modelHeaders`/`pricing` zero requests and zero sockets). |
+| R2 CLI and durable inputs | `589d442d65138bff211db46868167b203331d9d8` | `--contract` mixed with inline fields rejected before file read/daemon contact; hashed receipt storage keys and hash-only payloads with payload-hash identity; legacy raw rows replay verbatim; `confirmation.key` stripped, loopId correlations; subscription/error/reason redaction. Gate: build + 73 tests / 5 files; boundaries 8; canary scans over SQLite/WAL bytes, frames and CLI output. |
+| R3 containment | `6ea82138fe24d55242a41898bc9f57007975e57f` | SDK Bash refused explicitly in binding schema, daemon/worker resources and Pi preflight; `executeVerificationCheck` lifetime and drain bounded independent of leader exit; verified-ownership-only signaling; incomplete containment blocks and quarantines `INCOMPLETE_EVIDENCE`; no retry or new writer. Gate: build + 89 tests / 5 files; boundaries+protocol 20. |
+| R4 exact evidence and redaction | `714426b8305c76b6f40ca05fdb1cb03b249d5c4a` | Per-check isolated materialization of exact candidate tree with pre/post worktree and loop guards; `requireBaseHead` for verification/commit journal/recheck/pre-handoff and head==base evidence; configured literal + pattern + JSON-escaped secret redaction before truncation/storage with escaped-length slack. Parent probe `/tmp/plan-run-first-loop-r4-probe.mjs` had shown a 4096-byte escaped-secret prefix leak in both streams; fixed in the same phase before commit (now 10-byte `[REDACTED]`, no prefix). Gate: build + 80 tests / 4 files; boundaries 8. |
+| Review fixes | `47e03d92df3c44b824353126498bff5a313379d0` | Mixed-source guard moved into `preview.ts::mapSource` for direct `previewGoal`/`confirmGoalStart` callers; 4096-path ignored inventory replaced by bounded SHA-256 `ignoredDigest` (16 MiB git capture bound, fail closed). Gate: build + 103 tests / 5 files; boundaries 8. |
+
+Independent read-only review (source/metadata inspection, no test execution)
+on candidate `714426b`: **all nine findings closed on enforced paths; no new
+critical or high issues.** Two Medium findings were raised: (1) exported
+`previewGoal`/`confirmGoalStart` bypassed the mixed-source guard; (2)
+`listIgnoredPaths` capped ignored inventory at 4096 paths and blocked
+verification on large ignored trees such as `node_modules`. Both were fixed in
+`47e03d9`. Focused read-only re-review of `47e03d9` confirmed both Mediums
+closed, the prior nine findings and R3/R4 protections unchanged, and no new
+critical/high issues. Two Low notes remain as test-coverage limitations: the
+fail-closed ignored-digest boundary paths are not directly exercised, and
+there is no ignored-path-mutation guard test during verification. Legacy raw
+receipts/events (historical exposure) and group-only descendant containment
+were recorded as documented limitations.
+
 ## Provisional candidate identity
 
 - Base SHA: `7dbe11abb3d26511bc502c9dfef34cd1b0fe0fc9`
@@ -101,10 +187,33 @@ These provisional checks predate the clean candidate results above. The parent
 included the Phase 7 lock in the Phase 8 commit; the full five-path digest was
 `sha256:7a2773c8a7e2b6782fbf22f694cc5e44a3093861528fc7b15855d2a9165b6668`.
 
+### Remediation candidate identity (2027-01-01)
+
+- Base SHA: `079bf1d8f3fe801d4318cbb7473e798f6dd36d6b`
+- Qualified candidate SHA: `47e03d92df3c44b824353126498bff5a313379d0`
+- Changed-path digest for all 78 changed paths from base through candidate,
+  excluding this evidence file (same algorithm as above):
+  `sha256:086c73f9711ffcb1fed04ed39ef283cd0f20190738bbace18e71bc5379846c1e`
+- Code-only digest (76 paths, excluding docs):
+  `sha256:11ba937709a1e8f3fb499e105d494f5396037a7f0c1c4193f3a9ee2f27b88888`
+- Phase commit path digests (sorted staged paths with file-byte hashes at each
+  commit, including the prior phase lock line where carried): R1
+  `23d26cea9ac164965c3227f9decbaad63a0146a226689a7cd7774ccc5ebb7875` (base
+  `f4314cc`), R2
+  `f95d7babe965d3b80807262a8163d30e27e3157bcabf810e8a6a76f53ba46e22` (base
+  `f57bb493`), R3
+  `37079e3dbfdfaf84f6fafa488b957ae651a1d99812a215383455ba47e38858dd` (base
+  `589d442`), R4
+  `bc4073bfe24ff7f0f672883e21d0d7d169565958e94fa0d579427dd91b477061` (base
+  `6ea8213`), review fix
+  `ad28aeef7840b013f0c818cb132ee3fdd0daa7009912dc4d37f745fe490d7355` (base
+  `714426b`).
+
 ## Measured environment
 
 Measured on 2026-12-31 from the repository root with
-`export PATH="/opt/homebrew/opt/node@24/bin:$PATH"`:
+`export PATH="/opt/homebrew/opt/node@24/bin:$PATH"` (reverified unchanged for
+the remediation candidate on 2027-01-01):
 
 | Component | Actual value |
 |---|---|
@@ -199,6 +308,40 @@ Offline verification scripts are still `test`, `test:simulation`,
   `recheckVerifiedCommit`; safe Git argv/env helpers preserve the primary
   checkout, exclude dirty paths and never push.
 
+### Remediation interface and behavior changes (R1–R4)
+
+- **Binding (`@looper/protocol`, `@looper/worker`)**: strict non-secret
+  `WorkerExecutionBinding` (`workerExecutionBindingSchema`,
+  `validateWorkerExecutionBinding`, `createWorkerExecutionBinding`,
+  `workerExecutionBindingsEqual`, `WORKER_BINDING_*`) exported from protocol;
+  optional `binding` on `WorkerAssignment` coupled to `model`;
+  `workerExecutionBindingFor` exported from worker. Binding APIs are narrowed
+  to `anthropic-messages`, `openai-completions`, `openai-responses`,
+  `google-generative-ai`, `mistral-conversations`, `pi-messages`; base URLs
+  must be absolute http/https with no templates, userinfo, query or fragment;
+  `bash` is excluded from tool lists.
+- **CLI/preview (`@looper/cli`, `@looper/daemon`)**: `--contract` mixed with
+  inline goal, checks, review, policy, provider, model or limit options is
+  rejected before file read, target resolution or daemon contact, including
+  with `--yes`; `previewGoal` and `confirmGoalStart` reject YAML sources with
+  extra inline fields and plain sources carrying `content` at `mapSource`.
+- **Receipts (`@looper/daemon`)**: new receipt rows store
+  `key = h1-<sha256(scope\0key)>` and a `{version, payloadHash}` placeholder;
+  replay/conflict identity is the payload hash; legacy raw-key rows replay
+  verbatim without rewrite. The format is forward-only: pre-remediation
+  binaries cannot replay new rows, while remediation binaries replay legacy
+  rows.
+- **Containment/verification (`@looper/daemon`)**: SDK Bash is refused; checks
+  run in an isolated materialized copy whose HEAD branch is `looper-check` at
+  the authorized base with read-only object alternates; `executeVerificationCheck`
+  accepts optional `secrets`; `CandidateState.ignoredPaths` was replaced by
+  `ignoredDigest`; `collectConfiguredSecrets` is exported from `@looper/daemon`
+  for redaction only; `captureCandidateState` accepts `requireBaseHead`; evidence
+  and commit journal require HEAD equal to the authorized base.
+- **Unchanged**: M0 v1 status/subscription/foreground launch, offline scripts,
+  store schema 4, config schema version 1, wire loop DTO shapes and no new
+  dependencies. `verification-tree.ts` helpers are internal to the daemon.
+
 ## Live E2E opt-in gate
 
 `pnpm test:e2e` runs the opt-in live suite. It is **not authorized or run** in
@@ -272,9 +415,12 @@ LOOPER_LIVE_PRICE_CACHE_WRITE_MICROS_PER_MILLION_TOKENS=3750000 \
 pnpm test:e2e
 ```
 
-Do not run on `98dc09e`. For a remediated candidate, require explicit
-authorization, a disposable clean detached clone, passing offline gates,
-the negative consent check and a fresh security review. The live fixture
+Do not run on `98dc09e`. The remediation candidate `47e03d9` has clean offline
+qualification (248 tests), the negative consent proof and independent review;
+live acceptance still requires separate explicit authorization for that
+candidate (or a descendant), a disposable clean detached clone,
+operator-approved profile/pricing/caps and a fresh authorization record before
+dispatch. The live fixture
 creates a disposable private Looper home with a short socket, explicit
 worker resources under `<home>/worker/.looper/worker`, an isolated temporary
 Git project with no remotes, committed `value.txt` (`broken\n`), dirty staged
@@ -315,6 +461,9 @@ synthetic loopback only. Exact provider endpoint/model compatibility and
 reviewer strict JSON behavior remain unproven until an authorized live run.
 
 ## Provisional verification results
+
+> Historical record for the blocked pre-remediation candidate `98dc09e`;
+> superseded by the remediation candidate results above.
 
 All six offline commands in the verification chain exited 0 from the
 repository root:
@@ -362,13 +511,14 @@ No external effects or provider calls occurred. The live gate remains open;
 
 ### Fence and hygiene checks
 
-- `git diff --check` passed (exit 0).
-- Package ownership greps found Pi SDK references only in
-  `packages/worker/package.json`, `packages/worker/src/pi-adapter.ts` and
+- `git diff --check` passed (exit 0) for the remediation candidate.
+- Package ownership greps on candidate `47e03d9` found Pi SDK references only
+  in `packages/worker/package.json`, `packages/worker/src/pi-adapter.ts` and
   `packages/worker/src/resources.ts`; `node:sqlite` references only in
   `packages/daemon/src` (storage/owner). `tests/unit/boundaries.test.ts`
-  contains the worker-only positive SDK control and negative daemon-SDK /
-  client-SQLite fences.
+  passed 8 tests with the worker-only positive SDK control and negative
+  daemon-SDK / client-SQLite fences; `tests/unit/protocol.test.ts` is part of
+  the 58 passing unit tests.
 
 ## Seeds and deterministic inputs
 
@@ -384,32 +534,35 @@ responses; no ambient randomness, sleeps-as-assertions or network are used in
 the offline suites. Live E2E has no PRNG; its times/usage are real measured
 provider values and are only recorded on an authorized run.
 
-## Acceptance evidence map (provisional)
+## Acceptance evidence map (remediation candidate 47e03d9)
 
-| ID | Offline evidence (green on provisional tree) | Status / limitation |
+All rows below are green offline on candidate `47e03d9` unless noted;
+remediation additions are called out per row.
+
+| ID | Offline evidence (green on candidate `47e03d9`) | Status / limitation |
 |---|---|---|
-| ONE1 | `tests/unit/goal.test.ts` (contract/preview/confirm/stale negatives); `tests/integration/first-loop.test.ts` A1.1 preview/CLI/receipt/config-binding cases; `tests/integration/daemon.test.ts` loop method opt-in/unsupported rejections; `tests/unit/protocol.test.ts` | Green offline. Live model not run. |
+| ONE1 | `tests/unit/goal.test.ts` (contract/preview/confirm/stale negatives); `tests/integration/first-loop.test.ts` A1.1 preview/CLI/receipt/config-binding cases; `tests/integration/daemon.test.ts` loop method opt-in/unsupported rejections; `tests/unit/protocol.test.ts`. Remediation: R1 binding/catalog/drift negatives in `pi-adapter.test.ts`/`first-loop.test.ts`/`protocol.test.ts`; R2 mixed-source negatives in `cli.test.ts`/`daemon.test.ts`/`goal.test.ts`. | Green offline. Live model not run. |
 | ONE2 | `tests/integration/workspace.test.ts` dirty exclusions, owned worktree, poisoned Git env/hooks, checkpoint content; `tests/chaos/checkpoint.test.ts` interruption/removal; `tests/integration/first-loop.test.ts` A1.1/A1.2 preserve primary checkout and handoff; `tests/chaos/controls.test.ts` checkpoint drift preserves bytes | Green offline. |
-| ONE3 | `tests/integration/pi-adapter.test.ts` fresh bounded session, explicit resources, ambient discovery ignored, 10k history, retries/compaction/cancellation, caps/pricing/cost, reviewer read-only; `tests/chaos/worker.test.ts` process containment, deadlines, heartbeat/malformed/stale framing; `tests/chaos/controls.test.ts` F05 stuck worker | Green offline fixture. Real SDK/provider live unproven. |
-| ONE4 | `tests/unit/goal.test.ts` lifecycle/pause/stop guards; `tests/integration/admission.test.ts` reservation/settlement/uncertainty; `tests/simulation/budget.test.ts` F08 durability/invariants; `tests/integration/first-loop.test.ts` attempt ceiling/handoff; `tests/chaos/controls.test.ts` startup recovery blocks interrupted work | Green offline. M2 reconciliation of interrupted work remains blocked/pending. |
-| ONE5 | `tests/integration/verification.test.ts` evidence/check/reviewer/commit/unchanged/stale/tamper/migration cases; `tests/integration/first-loop.test.ts` A1.3/A1.4 missing reviewer, failed checks, empty-change skip, secret redaction, config binding; `tests/chaos/controls.test.ts` F09 checks/review races | Green offline. Live A1.5 pending. |
-| ONE6 | `tests/integration/cli.test.ts` loop CLI/status/compat/exit codes; `tests/integration/first-loop.test.ts` cross-process start/inspect/list/logs/redaction/disconnect; `tests/chaos/controls.test.ts` pause/resume/stop/emergency/startup/recovery/page truncation/resume receipts | Green offline. No PR/extension/TUI/service install. |
-| A1.1 | `tests/integration/first-loop.test.ts` (preview binds base/exclusions/policy, stale/invalid starts rejected, duplicate/dedup/conflict replay, config drift both preview and reviewer, secret canary rejection, legacy redaction, model overrides/headers/endpoints rejected/ bound); `tests/integration/daemon.test.ts` active loop frames/opt-in; `tests/chaos/controls.test.ts` rejected admission/preview no side effect | Green offline. |
+| ONE3 | `tests/integration/pi-adapter.test.ts` fresh bounded session, explicit resources, ambient discovery ignored, 10k history, retries/compaction/cancellation, caps/pricing/cost, reviewer read-only; `tests/chaos/worker.test.ts` process containment, deadlines, heartbeat/malformed/stale framing; `tests/chaos/controls.test.ts` F05 stuck worker. Remediation: R1 model/endpoint/auth binding and effective-model checks; R3 bash refusal and inherited-pipe/lingering-descendant containment in `pi-adapter.test.ts`/`verification.test.ts`/`first-loop.test.ts`. | Green offline fixture. Real SDK/provider live unproven. |
+| ONE4 | `tests/unit/goal.test.ts` lifecycle/pause/stop guards; `tests/integration/admission.test.ts` reservation/settlement/uncertainty; `tests/simulation/budget.test.ts` F08 durability/invariants; `tests/integration/first-loop.test.ts` attempt ceiling/handoff; `tests/chaos/controls.test.ts` startup recovery blocks interrupted work. Remediation: R2 hashed-receipt/legacy replay in `storage.test.ts`/`chaos/controls.test.ts`; R3 incomplete containment blocks without retry. | Green offline. M2 reconciliation of interrupted work remains blocked/pending. |
+| ONE5 | `tests/integration/verification.test.ts` evidence/check/reviewer/commit/unchanged/stale/tamper/migration cases; `tests/integration/first-loop.test.ts` A1.3/A1.4 missing reviewer, failed checks, empty-change skip, secret redaction, config binding; `tests/chaos/controls.test.ts` F09 checks/review races. Remediation: R4 isolated candidate checks, ignored-input and modify/test/restore negatives, worker-created commit rejection, literal/escaped secret redaction and persisted bytes in `verification.test.ts`/`workspace.test.ts`/`first-loop.test.ts`. | Green offline. Live A1.5 pending. |
+| ONE6 | `tests/integration/cli.test.ts` loop CLI/status/compat/exit codes; `tests/integration/first-loop.test.ts` cross-process start/inspect/list/logs/redaction/disconnect; `tests/chaos/controls.test.ts` pause/resume/stop/emergency/startup/recovery/page truncation/resume receipts. Remediation: R2 CLI mixed-source authorization and secret-bearing receipt/subscription redaction in `cli.test.ts`/`first-loop.test.ts`/`daemon.test.ts`. | Green offline. No PR/extension/TUI/service install. |
+| A1.1 | `tests/integration/first-loop.test.ts` (preview binds base/exclusions/policy, stale/invalid starts rejected, duplicate/dedup/conflict replay, config drift both preview and reviewer, secret canary rejection, legacy redaction, model overrides/headers/endpoints rejected/bound); `tests/integration/daemon.test.ts` active loop frames/opt-in; `tests/chaos/controls.test.ts` rejected admission/preview no side effect. Remediation: R1 explicit loopback endpoint binding and drift; R2 mixed sources; R4 ignored-only check/redaction and preview-source guard. | Green offline. |
 | A1.2 | `tests/integration/first-loop.test.ts` two-attempt fixture and 10,000 unrelated events bounded handoff; `tests/integration/pi-adapter.test.ts` 10k history; `tests/chaos/worker.test.ts`/`tests/chaos/controls.test.ts` fenced child/restart | Green with scripted fixtures. Real model A1.5 pending. |
-| A1.3 | `tests/integration/first-loop.test.ts` exhausted checks/missing reviewer never success, legal/blocked stop; `tests/integration/verification.test.ts` missing/failing/stale/tampered/unknown review and commit races; `tests/chaos/controls.test.ts` stuck worker, checkpoint tamper, stop during review | Green offline. |
-| A1.4 | `tests/simulation/budget.test.ts` seeded F08 replay/duplicate/unpriced/stale usage/uncertainty; `tests/integration/admission.test.ts` final slot/money races/global caps/migration; `tests/integration/first-loop.test.ts` unchanged no empty commit; `tests/chaos/controls.test.ts` F05–F09 pause/resume/stop/restart | Green offline. F05–F09 pass; M2 real restart reconciliation not claimed. |
-| A1.5 | `tests/e2e/first-loop.test.ts`: strict opt-in gate and synthetic guard tests; negative missing-consent proof above | **PENDING live authorization; no provider request/model result/usage recorded. Not a pass.** |
+| A1.3 | `tests/integration/first-loop.test.ts` exhausted checks/missing reviewer never success, legal/blocked stop; `tests/integration/verification.test.ts` missing/failing/stale/tampered/unknown review and commit races; `tests/chaos/controls.test.ts` stuck worker, checkpoint tamper, stop during review. Remediation: R3 incomplete containment blocks; R4 worker-created commit rejected. | Green offline. |
+| A1.4 | `tests/simulation/budget.test.ts` seeded F08 replay/duplicate/unpriced/stale usage/uncertainty; `tests/integration/admission.test.ts` final slot/money races/global caps/migration; `tests/integration/first-loop.test.ts` unchanged no empty commit; `tests/chaos/controls.test.ts` F05–F09 pause/resume/stop/restart. Remediation: R2 legacy receipt replay/conflict; R4 exact unchanged controls and head==base guards. | Green offline. F05–F09 pass; M2 real restart reconciliation not claimed. |
+| A1.5 | `tests/e2e/first-loop.test.ts`: strict opt-in gate and synthetic guard tests; negative missing-consent proof below | **PENDING live authorization; no provider request/model result/usage recorded. Not a pass.** |
 
 ## Failure-scenario coverage F05–F09
 
 | ID | Provisional evidence |
 |---|---|
 | F01–F04 | M0 evidence retained; M1 regression cases in `tests/integration/daemon.test.ts`, `tests/integration/storage.test.ts`, `tests/simulation/foundation.test.ts`, `tests/chaos/foundation.test.ts`. |
-| F05 | `tests/chaos/worker.test.ts` real child deadline/heartbeat/malformed/IPC loss/descendant cleanup; `tests/chaos/controls.test.ts` `F05: a stuck worker times out, retains uncertainty, blocks and never retries automatically`; `tests/integration/first-loop.test.ts` resource/check interference blocks, no overlapping writer. |
+| F05 | `tests/chaos/worker.test.ts` real child deadline/heartbeat/malformed/IPC loss/descendant cleanup; `tests/chaos/controls.test.ts` `F05: a stuck worker times out, retains uncertainty, blocks and never retries automatically`; `tests/integration/first-loop.test.ts` resource/check interference blocks, no overlapping writer. Remediation: R3 refused SDK bash, timeout escalation with verified ownership, inherited-pipe and lingering-descendant quarantine blocking with one attempt and no second writer. |
 | F06 | `tests/chaos/checkpoint.test.ts` kill after manifest rename before DB commit preserves previous checkpoint and work; interrupted workspace creation reconciles; `tests/integration/workspace.test.ts` missing committed content/unsafe restore blocks; `tests/chaos/controls.test.ts` `F06/F09: paused resume blocks on worktree-only checkpoint drift and preserves bytes`. |
 | F07 | `tests/unit/context.test.ts` mandatory context, bounded handoff, 10,000 history, overflow refusal; `tests/integration/pi-adapter.test.ts` compaction/overflow/retry/prompt budget/tool output caps; `tests/integration/first-loop.test.ts` 10k events bounded prompt; `tests/chaos/controls.test.ts` recovery within bounded events. |
-| F08 | `tests/simulation/budget.test.ts` seeded F08 replay, invariant oracle and negative controls; `tests/integration/admission.test.ts` global/lifetime/contract caps, same-loop final money race, independent slot races, reviewer/worker attempt ceiling, unpriced/missing receipts, duplicate/stale usage; `tests/integration/first-loop.test.ts` config/pricing drift. |
-| F09 | `tests/chaos/controls.test.ts` cooperative pause during tool/checkpoint/resume after restart, emergency stop revokes lease before interrupt/outranks pause, stop during review never commits, post-review check race blocks commit and preserves bytes, startup recovery blocks unsafe resume, pagination/truncation, resume config binding gate; `tests/integration/first-loop.test.ts` disconnect does not stop, queue/receipt races. |
+| F08 | `tests/simulation/budget.test.ts` seeded F08 replay, invariant oracle and negative controls; `tests/integration/admission.test.ts` global/lifetime/contract caps, same-loop final money race, independent slot races, reviewer/worker attempt ceiling, unpriced/missing receipts, duplicate/stale usage; `tests/integration/first-loop.test.ts` config/pricing drift. Remediation: R2 secret-key receipt replay/conflict without new effects. |
+| F09 | `tests/chaos/controls.test.ts` cooperative pause during tool/checkpoint/resume after restart, emergency stop revokes lease before interrupt/outranks pause, stop during review never commits, post-review check race blocks commit and preserves bytes, startup recovery blocks unsafe resume, pagination/truncation, resume config binding gate; `tests/integration/first-loop.test.ts` disconnect does not stop, queue/receipt races. Remediation: R2 secret mutation keys absent from DB/WAL/frames; R4 ignored-input/modify-test-restore, candidate mutation, worker commit and secret redaction cases. |
 
 ## Limitations and pending coverage
 
@@ -421,9 +574,45 @@ provider values and are only recorded on an authorized run.
   availability, pricing/token usage, model formatting of reviewer JSON,
   timeout or cap exhaustion. No automatic retry/fallback or purchased service
   is implied.
-- **Clean candidate**: the existing offline gates do not cover all the review
-  findings. Fixes require new tests, an independent review and a fresh clean
-  candidate run; these results do not qualify a later implementation.
+- **Clean candidate**: candidate `47e03d9` passed the clean detached offline
+  qualification (248 tests, 0 skipped), negative consent refusal, independent
+  review and focused re-review. Two Low test-coverage notes from the re-review
+  remain: fail-closed ignored-digest boundary paths are not directly exercised,
+  and there is no ignored-path-mutation guard test during verification.
+- **R1 provider binding limitations**: the explicit binding allowlist accepts
+  only `anthropic-messages`, `openai-completions`, `openai-responses`,
+  `google-generative-ai`, `mistral-conversations` and `pi-messages` with
+  absolute http/https base URLs without templates, userinfo, query or fragment;
+  profiles that relied on other Pi APIs (`google-vertex`,
+  `bedrock-converse-stream`, `azure-openai-responses`,
+  `openai-codex-responses`, `google-interactions`) are rejected fail-closed.
+  The SDK runtime reads a private 0400 catalog snapshot from a temporary
+  directory; cleanup is best effort on hard process kill (no credentials are
+  in the snapshot).
+- **R2 durable-input limitations**: historical exposure is not rewritten.
+  Receipts, events, metadata and logs written before R2 may still contain raw
+  mutation keys, raw YAML including comments, old correlations and
+  `confirmation.key`; they remain readable and are deliberately preserved.
+  New receipt storage is forward-only: pre-R2 binaries cannot replay rows
+  created by R2+ binaries, while R2+ binaries replay legacy raw rows.
+- **R3 containment limitations**: a descendant that escapes the owned process
+  group (for example via `setpgid`) cannot be signaled under the ownership
+  proof rules and may persist while the loop and workspace remain quarantined;
+  the SDK Bash tool is refused in M1 precisely because its detached group is
+  not owned, so re-enabling it requires a design where its group enters daemon
+  ownership. Trusted verification checks are operator-configured host commands,
+  not a sandbox.
+- **R4 verification limitations**: checks run in an isolated materialized copy
+  on branch `looper-check` at the authorized base with read-only object
+  alternates, so checks asserting the owned branch name or mutating `.git`
+  state fail closed; a single trusted check that modifies and then restores
+  content within itself is undetectable by the final fingerprint (inter-check
+  and non-restoring mutations are rejected). Copies for incomplete containment
+  remain quarantined under `runs/<loop>/verification/check-tree-*`; ignored
+  inventory digests fail closed beyond 16 MiB of Git output or a 30-second
+  scan; pre-R4 stored evidence is not rewritten, so historical check output
+  may still contain literal secrets. Legacy raw receipts/events and
+  group-only descendant containment remain documented limitations.
 - **Recovery**: M1 startup marks interrupted work blocked and offers no M2
   restart reconciliation; pause/stop are cooperative except emergency lease
   revocation; uncertain effects/usage/outbox entries stay uncertain and are
@@ -454,8 +643,10 @@ provider values and are only recorded on an authorized run.
 
 ## M2 handoff
 
-M1 implementation phases are committed, but acceptance is blocked. Resolve
-the review findings and requalify before proceeding. For eventual M2 work:
+M1 remediation phases are committed and offline requalified on candidate
+`47e03d9`, with all nine review findings and both post-review Medium findings
+closed by independent review. Acceptance still lacks live A1.5. For eventual
+M2 work:
 
 - Treat startup-blocked interrupted loops and uncertain outbox/usage/commit
   states as explicit M2 reconciliation inputs; define transition/evidence UI
@@ -477,7 +668,9 @@ the review findings and requalify before proceeding. For eventual M2 work:
 
 ## Next gate
 
-Keep A1.5 pending. After remediation, repeat the clean-candidate sequence and
-negative refusal above, then obtain a new independent security review. Live
-acceptance still requires separate authorization for a specific candidate,
-test account, provider, model, prices and caps. No promotion or self-hosting.
+Keep A1.5 pending. The remediation candidate `47e03d9` has clean detached
+offline qualification (248 tests), the negative consent proof and independent
+read-only review (and focused re-review after review fixes). Live acceptance
+still requires separate explicit authorization for a specific candidate, test
+account, provider, model, prices and caps, plus an authorized clean detached
+run that records real provider evidence. No promotion or self-hosting.

@@ -192,6 +192,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/verification
 
 ## Phase R4 — Bind checks to deliverable content and redact their output
 
+Locked at: 714426b8305c76b6f40ca05fdb1cb03b249d5c4a — 2027-01-01
+
 Objective: prevent false verification from intermediate mutations, ignored inputs or moved HEAD, and exclude literal credentials from evidence (ONE2/5/6, I02/09/13). Read [Git lifecycle](../architecture/git-lifecycle.md) and [testing](../quality/testing-strategy.md).
 
 Files: `P/daemon/src/{verify,runner,redaction,git/commit,git/command,git/snapshot,storage/evidence}.ts`, optional new `P/daemon/src/git/verification-tree.ts`, `tests/integration/{verification,workspace,first-loop}.test.ts`, `tests/chaos/controls.test.ts`.
@@ -205,3 +207,5 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/verification
 ## Remediation exit
 
 After R4, independently repeat the [clean candidate procedure](../quality/testing-strategy.md#candidate-identity-and-isolation) with offline frozen install, build, typecheck, unit, simulation, integration, chaos and isolated missing-consent refusal. Obtain independent read-only security review of the entire M1 change and all nine regressions. Record candidate, locks, measured evidence, review disposition and remaining limitations in a subsequent documentation-only commit. A1.5 still requires separate explicit approval.
+
+Exit recorded 2027-01-01: qualified candidate `47e03d92df3c44b824353126498bff5a313379d0` passed the clean detached offline qualification (248 tests, 0 skipped), negative consent refusal and independent read-only security review (all nine findings closed, no new critical/high; both post-review Medium findings fixed in `47e03d9` and confirmed closed by focused re-review). Evidence, locks and remaining limitations are in [m1-evidence.md](../quality/m1-evidence.md). A1.5 remains pending and unauthorized.
