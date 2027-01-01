@@ -2,22 +2,34 @@
 
 ```text
 User → native parent (SKILL.md)
-         ├─ fresh implementer → handoff
-         ├─ independent verifier → evidence
-         ├─ local Git commit by the parent
-         └─ node scripts/cli/looper.ts → one JSON decision, then exit
-                      ├─ pinned Markdown inputs
-                      ├─ Git facts and temporary index
-                      └─ SQLite events in the worktree Git directory
+         ├─ research → scout findings + architect options
+         ├─ editable spec → user approval
+         ├─ editable plan → user approval
+         └─ authorized execution (also accepts existing approved plans)
+              ├─ fresh implementer → handoff
+              ├─ independent verifier → evidence
+              ├─ review policy → local Git commit by the parent
+              └─ node scripts/cli/looper.ts → one JSON decision, then exit
+                   ├─ pinned Markdown inputs
+                   ├─ Git facts and temporary index
+                   └─ SQLite events in the worktree Git directory
 ```
 
 The harness supplies models, tools, permissions, authentication, steering and agent lifetimes. The skill tells the parent how to delegate and interpret the results. The scripts own legal transitions. A session can end without losing recorded state, but progress requires an active parent. There is no second agent loop.
 
-## Lifecycle
+## Drafts and approvals
 
-`init` pins the resolved plan, optional spec, branch, root and HEAD. `claim` consumes the current ticket before one writer starts. `submit` binds a sanitized handoff to an actual nonempty Git tree. `review` accepts a different verifier ID and explicit check results on that same tree. Failure returns to a same-scope repair, up to three repairs after the initial claim. Approval allows the parent to stage only the candidate. `seal` verifies the index and grants the commit action once. `record` verifies the actual direct parent and committed tree, then records the SHA, date and next phase atomically.
+The parent loads only the current [stage reference](../../SKILL.md#choose-the-entry-point) and template. Research and planning do not mutate Git or the execution ledger. Their durable artifacts are Markdown documents. Approval is a user decision about specific contents, not inferred from a filename or status field. After pinning, a scope revision requires a separate reviewed plan and reconciliation. See [D58](../decisions/skill.md#d58--one-skill-from-research-through-review).
+
+## Execution lifecycle
+
+`init` pins the resolved plan, optional spec, branch, root and HEAD. `claim` consumes the current ticket before one writer starts. `submit` binds a sanitized handoff to an actual nonempty Git tree. `review` accepts a different verifier ID and explicit check results on that same tree. Failure returns to a same-scope repair, up to three repairs after the initial claim. A passing report makes the candidate eligible for staging. The parent applies the review policy before staging only that candidate. Interactive approval is not a controller event. `seal` verifies the index and grants the commit action once. `record` verifies the actual direct parent and committed tree, then records the SHA, date and next phase atomically.
 
 On a new invocation, replay the latest run and inspect Git. `await-worker` and `await-commit` are reservations, not invitations to repeat the action. A matching commit after interruption yields `record`. Unknown effects, workspace drift or conflicting evidence require inspection, not rollback. The [operator reference](../../references/workflow.md) specifies recovery steps.
+
+## Proposed extension (not implemented)
+
+[Adaptive execution inside a verified phase](adaptive-execution.md) separates the approved phase contract from changeable task tactics. It proposes task checkpoints and objective-level evidence without a new runtime. The current unit of recovery remains the phase attempt.
 
 ## Script boundaries
 

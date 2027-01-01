@@ -1,0 +1,16 @@
+# Review policy
+
+Both policies require an approved plan, authorization to execute and make local commits, one fresh writer per attempt and a different fresh verifier. These are parent instructions. The controller checks reported evidence and Git identity, **not** user consent or policy. It does not persist the selected policy. Never infer continuous permission from a ticket, a plan or an earlier commit.
+
+## Evidence before approval
+
+Check every criterion against the actual diff and the verifier's results. Require focused checks and negative controls. For the last phase require the full offline suite and review the integrated change **before** the last commit, including the final candidate, not just `HEAD`. For sensitive changes require an independent read-only review of permissions, input, secrets, shell/network calls, data handling and failure cases. Give the reviewer the exact scope and shared child rule. Capture findings before closing it.
+
+Fold substantive findings into the verdict. Report every required unavailable or skipped check as `missing`, never `pass`. Submit a failed [review report](workflow.md#transactions) for failed or incomplete evidence. Carry the exact failure into a fresh same-scope attempt and verify again. Do not proceed with unresolved instruction conflicts. A user cannot waive a failed gate by approving a commit.
+
+## Before staging
+
+- **Interactive (default):** when `next` returns `seal`, present the objective, base, candidate tree, changed paths, verification evidence, risks and deviations. Ask whether this meets expectations, what to adjust, and whether to commit this candidate and continue. **Stop before staging** until the user approves the exact candidate. Approval to commit only means record the receipt and pause before the next claim. Require fresh approval for each phase and any changed candidate.
+- **Continuous (explicit):** proceed without a per-phase prompt while the user's authorization covers this run and all gates pass. Report each receipt. This is not unattended execution. Stop on a new decision, lost authority, drift, exhausted attempts or a user stop.
+
+On feedback requiring in-scope edits, do not stage. Follow [recovery](recovery.md) to invalidate the candidate, repair and reverify. A change to requirements or scope needs a revision, not a wider repair. If the user pauses, leave the candidate intact. Recheck `L next` and the exact reviewed tree on return. Approval does not extend to a different tree or branch.

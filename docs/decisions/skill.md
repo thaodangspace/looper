@@ -18,3 +18,11 @@ The original decisions and evidence remain available at Git revision `001c218`, 
 | D50–D56 | Retain offline verification, evidence discipline and multilingual interaction. Retire the M0–M8 release sequence, 01b cutover, self-promotion ladder and mandatory milestone document pairs. |
 
 The [workflow reference](../../references/workflow.md) and [invariants](../quality/invariants.md) govern current behavior. The [agent-loop comparison](../../research/agent-loop-architectures.md) and [Pi RPC findings](../../research/pi-rpc-1.12.0.md) are historical research, not a backlog or authorization to implement an autonomous driver.
+
+## D58 — One skill from research through review
+
+**Accepted direction.** Extend D57 with one parent entry point and stage-specific references for research, authoring, execution and recovery. Ship a compatible plan template rather than maintaining separate authoring and execution formats. Preserve direct entry for an approved plan. No dependency on separately installed planning skills, personal paths or a particular model.
+
+Keep judgment in the harness. Spec and plan approvals are distinct from authority to implement or commit. Interactive review pauses before staging; explicit continuous execution removes only that prompt. Both use the same controller and verification rules. Do not add a second orchestration loop, mutable lock markers or draft events to the execution ledger.
+
+The trade-off is that policy and human approval are not independently enforced by the scripts. After context loss the parent must reconfirm uncertain decisions. Revised or legacy plans require a manual, approved remaining-work handoff rather than automatic migration.

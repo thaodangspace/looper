@@ -1,14 +1,28 @@
 # Looper
 
-Looper is **one agent skill plus local scripts** for executing an approved Markdown implementation plan, one verified Git commit at a time. Pi or Claude Code runs the agents. Looper remembers which phase is active, what files were authorized, what the verifier reported and which commit landed.
+Looper is **one portable skill for spec-driven development** in Pi or Claude Code. Start with an idea, a spec or an approved Markdown plan. The parent coordinates research and document review, then delegates one independently verified change at a time. Local scripts track the execution phase, authorized files, reported evidence and commit receipts.
 
 There is no daemon, agent SDK, RPC adapter, model account, scheduler or installation service. Closing the harness stops progress. Reopening the same worktree lets a parent reconcile the run instead of repeating a commit.
 
 ## Use it
 
-1. Use Node.js 24+ with built-in TypeScript execution and SQLite, Git, and a harness with native subagents. No package install or build is needed to run the skill.
-2. Expose this directory as a skill named `looper`. For a one-session Pi trial, start `pi --skill /absolute/path/to/looper/SKILL.md` from a separate target repository. For Claude Code, place the skill directory under a supported skills location such as `~/.claude/skills/looper/`. Keep `SKILL.md`, `references/` and `scripts/` together. No parent repository setup is changed here.
-3. On a clean branch, ask the parent to run a specific plan and authorize local commits. In Pi, for example: `/skill:looper Execute ./plans/01_impl_greeting.md, one verified local commit per phase.` To continue later, ask Looper to resume in the same worktree.
+Use a harness with native subagents. Execution needs Git and Node.js 24+ with built-in TypeScript execution and SQLite. No package install or build is needed. Keep `SKILL.md`, `references/`, `templates/` and `scripts/` together. For a one-session Pi trial, start `pi --skill /absolute/path/to/looper/SKILL.md` from a separate target repository. Claude Code can discover the same directory under a supported skills location such as `~/.claude/skills/looper/`.
+
+Choose one starting point. These examples are Pi skill requests, not shell commands:
+
+```text
+/skill:looper research offline sync options
+/skill:looper spec offline sync for notes
+/skill:looper plan ./plans/01_spec_sync.md
+/skill:looper build offline sync for notes
+/skill:looper run ./plans/01_impl_sync.md interactive
+/skill:looper status
+/skill:looper resume
+```
+
+`research`, `spec` and `plan` stop at their respective deliverables. `build` takes an idea through separate spec and plan approvals. A direct `run` uses an already approved plan. Both execution paths require a clean worktree and authority to implement and commit locally. **Interactive** review pauses before staging each phase. Choose **continuous** explicitly to proceed through passing phases without those prompts. Neither mode bypasses checks or resolves scope changes automatically.
+
+Drafts live in user-selected Markdown files. After execution starts, the spec and plan are immutable. Use [recovery](references/recovery.md) for draft review, interruption or a new revision. Older plans with inline locks need reconciliation, not automatic import. No separate planning or plan-running skill is required.
 
 See [SKILL.md](SKILL.md) for the agent procedure and [the workflow reference](references/workflow.md) for an example plan, input schema and recovery steps. The controller is also directly inspectable:
 

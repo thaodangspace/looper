@@ -19,3 +19,6 @@ These are local workflow guarantees, not the old service's host-level promises. 
 | I13 | Store only bounded, sanitized reports and metadata. The parent must withhold secrets and private reasoning. |
 | I14 | No script commits, pushes, deploys or promotes. A local commit requires an authorized parent. |
 | I15 | No idle execution or inference. A new command is required to advance. |
+| I16 | Drafts are editable before pinning only. The parent must distinguish spec approval, plan approval and execution/commit authority. Never infer approval from documents. |
+| I17 | Interactive is the default. The parent must obtain consent for the exact verified candidate before staging unless continuous execution was explicitly authorized. Both policies retain every evidence gate. |
+| I18 | A revision preserves pinned inputs and completed receipts. Require explicit reconciliation and approval of the remaining work; never silently transfer authority between runs. |
