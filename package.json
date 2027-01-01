@@ -4,29 +4,14 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.33.2",
-  "engines": {
-    "node": "24.x"
-  },
+  "engines": { "node": ">=24" },
   "scripts": {
-    "build": "tsc -b && node scripts/manifest.mjs",
-    "typecheck": "tsc -b --force",
-    "test": "vitest run --dir tests/unit",
-    "test:simulation": "vitest run --dir tests/simulation",
-    "test:integration": "vitest run --dir tests/integration",
-    "test:chaos": "vitest run --dir tests/chaos",
-    "test:e2e": "vitest run --dir tests/e2e"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/*.test.ts",
+    "check": "pnpm typecheck && pnpm test"
   },
   "devDependencies": {
-    "@looper/cli": "workspace:*",
-    "@looper/client": "workspace:*",
-    "@looper/core": "workspace:*",
-    "@looper/daemon": "workspace:*",
-    "@looper/pi-extension": "workspace:*",
-    "@looper/protocol": "workspace:*",
-    "@looper/tui": "workspace:*",
-    "@looper/worker": "workspace:*",
     "@types/node": "24.19.5",
-    "typescript": "6.0.3",
-    "vitest": "4.1.12"
+    "typescript": "6.0.3"
   }
 }

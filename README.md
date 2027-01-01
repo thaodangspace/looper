@@ -1,20 +1,29 @@
 # Looper
 
-A local-first engine for long-running work with Pi agents. A per-user service remembers what to do; short-lived workers do the work. Closing the terminal does not end a loop.
+Looper is **one agent skill plus local scripts** for executing an approved Markdown implementation plan, one verified Git commit at a time. Pi or Claude Code runs the agents. Looper remembers which phase is active, what files were authorized, what the verifier reported and which commit landed.
 
-**Design baseline only. No CLI, packages or service exist yet.** Commands below describe the target interface, not installation instructions.
+There is no daemon, agent SDK, RPC adapter, model account, scheduler or installation service. Closing the harness stops progress. Reopening the same worktree lets a parent reconcile the run instead of repeating a commit.
+
+## Use it
+
+1. Use Node.js 24+ with built-in TypeScript execution and SQLite, Git, and a harness with native subagents. No package install or build is needed to run the skill.
+2. Expose this directory as a skill named `looper`. For a one-session Pi trial, start `pi --skill /absolute/path/to/looper/SKILL.md` from a separate target repository. For Claude Code, place the skill directory under a supported skills location such as `~/.claude/skills/looper/`. Keep `SKILL.md`, `references/` and `scripts/` together. No parent repository setup is changed here.
+3. On a clean branch, ask the parent to run a specific plan and authorize local commits. In Pi, for example: `/skill:looper Execute ./plans/01_impl_greeting.md, one verified local commit per phase.` To continue later, ask Looper to resume in the same worktree.
+
+See [SKILL.md](SKILL.md) for the agent procedure and [the workflow reference](references/workflow.md) for an example plan, input schema and recovery steps. The controller is also directly inspectable:
 
 ```sh
-looper start 'Fix the failing authentication tests'   # preview a goal
-looper start --plan ./docs/plans/01_impl_first-loop.md
-looper start --mode scheduled --interval 15m 'Check CI and fix failures'
-looper start --mode continuous 'Improve test coverage in src/parser'
-looper attach 001 --watch
-looper pause 001
+node /absolute/path/to/looper/scripts/cli/looper.ts --help
+node /absolute/path/to/looper/scripts/cli/looper.ts status
+node /absolute/path/to/looper/scripts/cli/looper.ts next
 ```
 
-The same service will back `/loop` in Pi, a standalone dashboard and a scriptable CLI. Goals can be multilingual. The default creation path shows the contract, checks, limits and Git effects before starting.
+## What Looper checks
 
-**Trust boundary:** Use only with trusted repositories, models, tools and accounts. Workers can run commands with the user's host privileges. A worktree separates changes, not permissions. The target default can publish a branch and draft PR; automatic merge is opt-in. M1–M3 are explicitly local-only.
+A single claim authorizes an explicit file scope. The parent delegates the work and verification to different agents. The controller checks Git state against the claimed paths, records bounded evidence, seals the reviewed staged tree and accepts only a single direct commit with that tree. It never runs commands from Markdown, stages the user's index, makes a commit or pushes. The parent remains responsible for running the right checks, reviewing their results and making the local commit.
 
-Start with the [documentation map](docs/README.md), [roadmap](docs/roadmap.md) or [contributor instructions](AGENTS.md). The independent repository belongs at `pi-stuff/extensions/looper` as a pinned submodule. Release and commit history belong here, not in the parent checkout.
+The private worktree ledger lives at `<git-dir>/looper-skill-v1.sqlite`. It is not committed or synced. Use trusted repositories, hooks and agents. This is coordination, not a sandbox or independent proof that an agent ran a test.
+
+## Development
+
+Node 24 and pnpm 10: `pnpm install --frozen-lockfile` then `pnpm check`. Tests use temporary Git repositories. See [architecture](docs/architecture/overview.md), [invariants](docs/quality/invariants.md), [roadmap](docs/roadmap.md) and [the decision record](docs/decisions/skill.md). The old service and its milestone plans were retired, not migrated. Existing service data is not read or changed by this skill.

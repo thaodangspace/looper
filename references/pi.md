@@ -1,0 +1,9 @@
+# Pi native delegation
+
+Use the existing Pi session and its configured model, permissions, skills and subagent tools. Do not start another Pi process. This skill requires `interactive_subagent` and `interactive_subagent_control` or their compatible legacy `hc_` pair. Check the advertised agent catalog. Never install tools or trust a project silently.
+
+- **Implement:** one `implementer` (or a catalogued writing `worker`) with the filled brief as `task`, `cwd` set to the target repository root and `background: true`. Do not batch writers. Report the child ID and yield the turn. Wait for the completion notification, not a polling loop. Keep the parent available for interventions without editing the tree.
+- **Collect:** use `interactive_subagent_control` with `action: "result"`, the returned `id` and `verbosity: "full"` for the bounded authoritative result. Notification previews, screen output and session files are not verification. Use `wait` only in a synchronous environment without notifications. If blocked, use `attach` and relay the command to the user. Never answer the dialog yourself.
+- **Verify:** start a separate fresh `verifier` with a no-edits instruction and exact approved commands. For read-only inspection use a catalogued `reviewer`. Check the evidence before reporting the verifier's real ID to the controller. Do not use the writer as verifier.
+- **Close:** collect reports before closing settled children. Keep the writer until the phase receipt or rejection is recorded. Before a repair, close settled children and claim a fresh writer. If a child is still active, wait for settlement or obtain explicit interruption instructions.
+- **Resume:** `list` can locate children still managed by this session. After reload or restart do not assume that a missing child stopped writing. Confirm ownership and workspace state with the user before `retry` if in doubt.

@@ -1,0 +1,20 @@
+# D57 — Run Looper as one skill plus scripts
+
+**Accepted direction.** The user needs reliable phase execution inside an existing coding harness. The harness already supplies model access, tools, delegation and permissions. Looper supplies a small, deterministic record of what may happen next. This replaces both the original embedded SDK design and the proposed Pi RPC cutover. It deliberately gives up execution without a parent session.
+
+The original decisions and evidence remain available at Git revision `001c218`, for example `git show 001c218:docs/decisions/0001-runtime.md`. They are not current specifications. The following map preserves historical decision IDs without keeping obsolete work plans active.
+
+| IDs | Disposition |
+|---|---|
+| D1–D5 | Replace the service, trigger modes and autonomous planning with a native parent, one ordered plan and fresh bounded attempts. |
+| D6–D9 | Retain user authority, independent verification, bounded repairs and reconciliation; use a local ledger rather than a service. |
+| D10–D13 | One clean caller-selected Git worktree, serialized writes and parent-owned local commits. No automatic integration or delivery. |
+| D14–D17 | Retire SDK/RPC execution, resource routing and provider accounting. The native harness owns runtime policy. |
+| D18–D22 | Keep SQLite for local state, scoped handoffs and the trusted-host assumption. Drop retrieval layers and global memory. |
+| D23–D29 | Retire supervised services, scheduling, queues, hosting integrations and automatic PR lifecycle. |
+| D30–D35 | One `looper` skill in this repository. Preserve repository independence, Node 24, strict TypeScript and eight version-aligned private script workspaces. Use Node's test runner. No extension registration or release service. |
+| D36–D44 | Keep explicit approval, bounded observations and role separation. Conversation, interruptions and UI belong to the harness. No daemon controls or service configuration. |
+| D45–D49 | Use a small numbered Markdown subset and digest-bound evidence instead of a DAG, artifact registry or impact engine. |
+| D50–D56 | Retain offline verification, evidence discipline and multilingual interaction. Retire the M0–M8 release sequence, 01b cutover, self-promotion ladder and mandatory milestone document pairs. |
+
+The [workflow reference](../../references/workflow.md) and [invariants](../quality/invariants.md) govern current behavior. The [agent-loop comparison](../../research/agent-loop-architectures.md) and [Pi RPC findings](../../research/pi-rpc-1.12.0.md) are historical research, not a backlog or authorization to implement an autonomous driver.
