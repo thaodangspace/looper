@@ -25,7 +25,12 @@ import {
   type ReviewVerdict,
 } from "@looper/core";
 import { buildWorkerAssignment } from "./context.js";
-import { redactBoundedText, redactText } from "./redaction.js";
+import {
+  collectConfiguredSecrets, redactBoundedText, redactText,
+} from "./redaction.js";
+import {
+  candidateTreeUnchanged, materializeCandidateTree,
+} from "./git/verification-tree.js";
 import { GitCommandError, runGit } from "./git/command.js";
 import {
   captureCandidateState, CommitError, type CandidateState,
@@ -748,9 +753,34 @@ export async function executeVerificationCheck(input: {
   };
   readonly cwd: string;
   readonly environment?: CheckEnvironment;
+  /** Literal configured secrets redacted from both streams before truncation or storage. */
+  readonly secrets?: readonly string[];
 }): Promise<EvidenceCheckRecord> {
   if (!isRecord(input)) throw new TypeError("Invalid check execution input");
   const { check, scope, binding, cwd } = input;
+  const secrets: readonly string[] = input.secrets ?? [];
+  if (!Array.isArray(secrets) || secrets.length > 64 ||
+      secrets.some((secret) =>
+        typeof secret !== "string" || secret.length === 0 ||
+        Buffer.byteLength(secret, "utf8") > 32768 ||
+        Buffer.byteLength(JSON.stringify(secret).slice(1, -1), "utf8") > 32768)) {
+    throw new TypeError("Invalid check redaction secrets");
+  }
+  // Capture slack beyond the storage limit guarantees that a literal secret
+  // beginning inside the stored window is captured whole (and therefore
+  // redacted whole) instead of leaking a prefix at the truncation boundary.
+  // The JSON-escaped representation redacted alongside the raw form can be
+  // longer than the raw bytes, so both forms bound the required slack.
+  const maxSecretBytes = secrets.reduce(
+    (max, secret) => Math.max(
+      max,
+      Buffer.byteLength(secret, "utf8"),
+      Buffer.byteLength(JSON.stringify(secret).slice(1, -1), "utf8"),
+    ),
+    0,
+  );
+  const captureLimit = MAX_CHECK_CAPTURE_BYTES +
+    Math.min(65_536, Math.max(8192, maxSecretBytes + 1024));
   if (typeof check.id !== "string" || !Array.isArray(check.argv) || check.argv.length === 0) {
     throw new TypeError("Invalid check command");
   }
@@ -817,15 +847,15 @@ export async function executeVerificationCheck(input: {
       }
     }
     const collect = (chunks: Buffer[], chunk: Buffer, current: number): number => {
-      if (current >= MAX_CHECK_CAPTURE_BYTES) {
+      if (current >= captureLimit) {
         truncated = true;
         return current;
       }
-      const remaining = MAX_CHECK_CAPTURE_BYTES - current;
+      const remaining = captureLimit - current;
       if (chunk.length > remaining) {
         chunks.push(chunk.subarray(0, remaining));
         truncated = true;
-        return MAX_CHECK_CAPTURE_BYTES;
+        return captureLimit;
       }
       chunks.push(chunk);
       return current + chunk.length;
@@ -932,18 +962,29 @@ export async function executeVerificationCheck(input: {
             return "";
           }
         };
-        let stdoutText = redactBoundedText(decode(stdoutChunks), {
+        const decodedStdout = decode(stdoutChunks);
+        const decodedStderr = decode(stderrChunks);
+        if (Buffer.byteLength(decodedStdout, "utf8") > MAX_CHECK_CAPTURE_BYTES ||
+            Buffer.byteLength(decodedStderr, "utf8") > MAX_CHECK_CAPTURE_BYTES) {
+          truncated = true;
+        }
+        let stdoutText = redactBoundedText(decodedStdout, {
           maxBytes: MAX_CHECK_CAPTURE_BYTES,
+          ...(secrets.length === 0 ? {} : { secrets }),
         });
-        let stderrText = redactBoundedText(decode(stderrChunks), {
+        let stderrText = redactBoundedText(decodedStderr, {
           maxBytes: MAX_CHECK_CAPTURE_BYTES,
+          ...(secrets.length === 0 ? {} : { secrets }),
         });
         const missingCode = spawnError?.code;
         const missing = missingCode === "ENOENT" || missingCode === "ENOTDIR";
         if (spawnError !== undefined && !missing) {
           stderrText = redactBoundedText(
             `spawn error ${spawnError.code ?? "unknown"}`,
-            { maxBytes: MAX_CHECK_CAPTURE_BYTES },
+            {
+              maxBytes: MAX_CHECK_CAPTURE_BYTES,
+              ...(secrets.length === 0 ? {} : { secrets }),
+            },
           );
         }
         if (missing) {
@@ -1169,9 +1210,10 @@ function mapCandidateError(error: unknown): VerificationFailure {
 async function captureState(
   home: string,
   workspace: WorkspaceRecord,
+  options?: { readonly requireBaseHead?: boolean },
 ): Promise<{ readonly ok: true; readonly state: CandidateState } | { readonly failure: VerificationFailure }> {
   try {
-    return { ok: true, state: await captureCandidateState(home, workspace) };
+    return { ok: true, state: await captureCandidateState(home, workspace, options) };
   } catch (error) {
     return { failure: mapCandidateError(error) };
   }
@@ -1181,7 +1223,9 @@ function candidateMatches(baseline: CandidateState, state: CandidateState): bool
   return state.subjectDigest === baseline.subjectDigest &&
     state.snapshotDigest === baseline.snapshotDigest &&
     state.headSha === baseline.headSha &&
-    state.branchRef === baseline.branchRef;
+    state.branchRef === baseline.branchRef &&
+    state.ignoredPaths.length === baseline.ignoredPaths.length &&
+    state.ignoredPaths.every((path, index) => path === baseline.ignoredPaths[index]);
 }
 
 function targetCheckIdsFor(input: VerifyCandidateInput, contract: GoalContract): readonly string[] {
@@ -1219,7 +1263,11 @@ function buildDiffChunks(diff: string): readonly string[] {
 async function boundedReviewDiff(
   worktreePath: string,
   snapshot: CandidateState["snapshot"],
+  secrets?: readonly string[],
 ): Promise<string> {
+  const secretOptions = secrets === undefined || secrets.length === 0
+    ? {}
+    : { secrets };
   const parts: string[] = [];
   let truncated = false;
   try {
@@ -1228,6 +1276,7 @@ async function boundedReviewDiff(
       args: ["diff", "--no-color", "--no-ext-diff", "--unified=1", "HEAD", "--"],
       maxOutputBytes: MAX_REVIEWER_DIFF_BYTES,
       timeoutMs: 10_000,
+      ...secretOptions,
     });
     parts.push(diff.stdout);
     if (diff.truncated || diff.stdout.includes("\n[truncated]\n")) truncated = true;
@@ -1250,6 +1299,7 @@ async function boundedReviewDiff(
         ],
         maxOutputBytes: remaining,
         timeoutMs: 10_000,
+        ...secretOptions,
       });
       if (result.stdout.length > 0) {
         parts.push(result.stdout);
@@ -1264,7 +1314,10 @@ async function boundedReviewDiff(
   if (truncated && !text.includes("[truncated]")) {
     text += "\n[bounded diff truncated]\n";
   }
-  return redactBoundedText(text, { maxBytes: MAX_REVIEWER_DIFF_BYTES });
+  return redactBoundedText(text, {
+    maxBytes: MAX_REVIEWER_DIFF_BYTES,
+    ...secretOptions,
+  });
 }
 
 function buildReviewerInstructions(
@@ -1297,6 +1350,7 @@ function buildReviewHandoff(args: {
   readonly changed: boolean;
   readonly changedPaths: readonly string[];
   readonly diff: string;
+  readonly secrets?: readonly string[];
 }): { readonly ok: true; readonly handoff: { readonly summary: string; readonly warnings?: readonly string[] } } |
   { readonly ok: false; readonly detail: string } {
   const digest = verificationInputDigest({
@@ -1325,6 +1379,9 @@ function buildReviewHandoff(args: {
   }
   const summary = redactBoundedText(lines.join("\n"), {
     maxBytes: REVIEW_HANDOFF_SUMMARY_BYTES,
+    ...(args.secrets === undefined || args.secrets.length === 0
+      ? {}
+      : { secrets: args.secrets }),
   });
   const warnings = buildDiffChunks(args.diff);
   const handoff = {
@@ -1612,6 +1669,7 @@ interface PersistFailureArgs {
   readonly current: boolean;
   readonly complete: boolean;
   readonly targetCheckIds: readonly string[];
+  readonly redactionSecrets?: readonly string[];
 }
 
 async function recordEvidenceSet(
@@ -1639,9 +1697,15 @@ async function recordEvidenceSet(
     checks: args.checks,
     review: args.review,
     targetCheckIds: args.targetCheckIds,
+    ...(args.redactionSecrets === undefined
+      ? {}
+      : { redactionSecrets: args.redactionSecrets }),
   };
+  // Secrets are consumed only by the storage normalizer inside the
+  // transaction; the durable receipt payload hash never includes them.
+  const { redactionSecrets: _redactionSecrets, ...payloadInput } = evidenceInput;
   try {
-    const applied = store.applyOnce("evidence", args.input.evidenceId, evidenceInput, (ctx) =>
+    const applied = store.applyOnce("evidence", args.input.evidenceId, payloadInput, (ctx) =>
       ctx.recordEvidence(evidenceInput));
     return { record: applied.result, replayed: applied.replayed };
   } catch (error) {
@@ -1893,7 +1957,7 @@ export async function verifyCandidate(
     expectedGuard.loop.epoch,
   );
   if (accountingFailure !== undefined) return accountingFailure;
-  const baselineCapture = await captureState(home, workspace);
+  const baselineCapture = await captureState(home, workspace, { requireBaseHead: true });
   if ("failure" in baselineCapture) return baselineCapture.failure;
   const afterCaptureGuard = readLoopGuard(
     store,
@@ -1909,6 +1973,16 @@ export async function verifyCandidate(
     subjectDigest: baseline.subjectDigest,
     snapshotDigest: baseline.snapshotDigest,
   };
+  // Literal configured credentials are collected only for redaction of
+  // check output; they never enter the request digest or durable payloads.
+  let checkSecrets: readonly string[] = [];
+  try {
+    checkSecrets = collectConfiguredSecrets(home);
+  } catch {
+    return failure("blocked", "WORKSPACE_INVALID", {
+      detail: "Configured worker credentials are unavailable",
+    });
+  }
   let claimApplied;
   try {
     claimApplied = store.applyOnce("verification-claim", input.evidenceId, {
@@ -1962,6 +2036,7 @@ export async function verifyCandidate(
       current: options.current ?? true,
       complete: options.complete ?? true,
       targetCheckIds,
+      ...(checkSecrets.length === 0 ? {} : { redactionSecrets: checkSecrets }),
     });
     return failure(decision, reason, {
       ...(options.detail === undefined ? {} : { detail: options.detail }),
@@ -1982,19 +2057,132 @@ export async function verifyCandidate(
 
   const checkEnvironment = input.checkEnvironment;
   const contractChecks = new Map(contract.checks.map((check) => [check.id, check]));
+  type BoundOutcome =
+    | { readonly kind: "record"; readonly record: EvidenceCheckRecord }
+    | {
+      readonly kind: "candidate-changed";
+      readonly record?: EvidenceCheckRecord;
+      readonly detail: string;
+    }
+    | {
+      readonly kind: "guard";
+      readonly failure: VerificationFailure;
+      readonly record?: EvidenceCheckRecord;
+      readonly persist: boolean;
+    }
+    | {
+      readonly kind: "materialize-failed";
+      readonly record?: EvidenceCheckRecord;
+      readonly detail: string;
+    };
+  // Runs one check against a fresh isolated materialization of the exact
+  // candidate tree, with the original worktree identity (base HEAD, owned
+  // branch, subject/snapshot digests and ignored inventory) guarded before
+  // and after the command. A check therefore cannot certify content it or
+  // a sibling check transiently created: mutations land in the disposable
+  // copy, are detected by fingerprint, and ignored inputs do not exist in
+  // the copy at all. Unconfirmed containment leaves the copy in place as
+  // quarantine evidence and stops the batch (R3 behavior preserved).
+  const runBoundCheck = async (args: {
+    readonly check: CheckCommand;
+    readonly scope: EvidenceCheckScope;
+    readonly loopGuard: () => ReturnType<typeof readLoopGuard>;
+  }): Promise<BoundOutcome> => {
+    const before = await captureState(home, workspace, { requireBaseHead: true });
+    if ("failure" in before) return { kind: "guard", failure: before.failure, persist: false };
+    if (!candidateMatches(baseline, before.state)) {
+      return {
+        kind: "candidate-changed",
+        detail: `Candidate changed before ${args.scope} check ${args.check.id}`,
+      };
+    }
+    const beforeLoop = args.loopGuard();
+    if ("failure" in beforeLoop) {
+      return { kind: "guard", failure: beforeLoop.failure, persist: true };
+    }
+    let materialized;
+    try {
+      materialized = await materializeCandidateTree({
+        home,
+        workspace,
+        treeSha: baseline.subjectDigest,
+      });
+    } catch (error) {
+      return {
+        kind: "materialize-failed",
+        detail: error instanceof CommitError
+          ? redactText(error.message)
+          : "Candidate materialization failed",
+      };
+    }
+    const record = await executeVerificationCheck({
+      check: args.check,
+      scope: args.scope,
+      binding,
+      cwd: materialized.root,
+      ...(checkEnvironment === undefined ? {} : { environment: checkEnvironment }),
+      ...(checkSecrets.length === 0 ? {} : { secrets: checkSecrets }),
+    });
+    if (!record.complete) return { kind: "record", record };
+    let unchanged = false;
+    try {
+      unchanged = await candidateTreeUnchanged(materialized);
+    } catch {
+      unchanged = false;
+    }
+    materialized.cleanup();
+    if (!unchanged) {
+      return {
+        kind: "candidate-changed",
+        record,
+        detail: `Check ${args.check.id} mutated its isolated candidate copy`,
+      };
+    }
+    const after = await captureState(home, workspace, { requireBaseHead: true });
+    if ("failure" in after) return { kind: "guard", failure: after.failure, record, persist: false };
+    if (!candidateMatches(baseline, after.state)) {
+      return {
+        kind: "candidate-changed",
+        record,
+        detail: `Candidate changed during ${args.scope} check ${args.check.id}`,
+      };
+    }
+    const afterLoop = args.loopGuard();
+    if ("failure" in afterLoop) {
+      return { kind: "guard", failure: afterLoop.failure, record, persist: true };
+    }
+    return { kind: "record", record };
+  };
   for (const id of targetCheckIds) {
     const check = contractChecks.get(id)!;
-    const record = await executeVerificationCheck({
+    const outcome = await runBoundCheck({
       check,
       scope: "targeted",
-      binding,
-      cwd: workspace.worktreePath,
-      ...(checkEnvironment === undefined ? {} : { environment: checkEnvironment }),
+      loopGuard: () => readLoopGuard(store, input, contractBinding, {
+        revision: boundRevision,
+        epoch: boundEpoch,
+      }),
     });
-    checks.push(record);
+    if (outcome.record !== undefined) checks.push(outcome.record);
+    if (outcome.kind === "candidate-changed") {
+      return await persistFailure("blocked", "CANDIDATE_CHANGED", {
+        detail: outcome.detail,
+        current: false,
+      });
+    }
+    if (outcome.kind === "guard") {
+      if (!outcome.persist) return outcome.failure;
+      return await persistFailure("blocked", outcome.failure.reason, {
+        detail: outcome.failure.detail,
+        current: false,
+      });
+    }
+    if (outcome.kind === "materialize-failed") {
+      return await persistFailure("failed", "GIT_FAILED", { detail: outcome.detail });
+    }
     // Unproven containment stops the batch: no further check (and no
     // reviewer or writer) runs while a descendant may still be live.
-    if (!record.complete) break;
+    if (!outcome.record.complete) break;
   }
   const targetedFailed = checks.find((check) => check.status !== "passed" || !check.complete);
   if (targetedFailed !== undefined) {
@@ -2016,27 +2204,6 @@ export async function verifyCandidate(
       detail: `Targeted check ${targetedFailed.id} failed (${targetedFailed.status})`,
     });
   }
-  const afterTargetedState = await captureState(home, workspace);
-  if ("failure" in afterTargetedState) return afterTargetedState.failure;
-  if (!candidateMatches(baseline, afterTargetedState.state)) {
-    return await persistFailure("blocked", "CANDIDATE_CHANGED", {
-      detail: "Candidate changed during targeted checks",
-      current: false,
-    });
-  }
-  const afterTargetedLoop = readLoopGuard(
-    store,
-    input,
-    contractBinding,
-    { revision: boundRevision, epoch: boundEpoch },
-  );
-  if ("failure" in afterTargetedLoop) {
-    return await persistFailure("blocked", afterTargetedLoop.failure.reason, {
-      detail: afterTargetedLoop.failure.detail,
-      current: false,
-    });
-  }
-
   const inputDigest = verificationInputDigest(binding);
   const changedPaths = Object.freeze([
     ...new Set([
@@ -2047,7 +2214,7 @@ export async function verifyCandidate(
   ].sort());
   let diff: string;
   try {
-    diff = await boundedReviewDiff(workspace.worktreePath, baseline.snapshot);
+    diff = await boundedReviewDiff(workspace.worktreePath, baseline.snapshot, checkSecrets);
   } catch (error) {
     return await persistFailure("failed", "GIT_FAILED", {
       detail: error instanceof Error ? redactText(error.message) : undefined,
@@ -2072,6 +2239,7 @@ export async function verifyCandidate(
     changed: baseline.changed,
     changedPaths,
     diff,
+    secrets: checkSecrets,
   });
   if (!handoff.ok) {
     return await persistFailure("blocked", "REVIEW_PACKAGE_OVERFLOW", {
@@ -2365,7 +2533,7 @@ export async function verifyCandidate(
     criteria: response.criteria,
     ...(response.findings === undefined ? {} : { findings: response.findings }),
   });
-  const afterReviewState = await captureState(home, workspace);
+  const afterReviewState = await captureState(home, workspace, { requireBaseHead: true });
   if ("failure" in afterReviewState) return afterReviewState.failure;
   if (!candidateMatches(baseline, afterReviewState.state)) {
     return await persistFailure("blocked", "CANDIDATE_CHANGED", {
@@ -2376,25 +2544,50 @@ export async function verifyCandidate(
     });
   }
   for (const required of contract.checks) {
-    const record = await executeVerificationCheck({
+    const outcome = await runBoundCheck({
       check: required,
       scope: "full",
-      binding,
-      cwd: workspace.worktreePath,
-      ...(checkEnvironment === undefined ? {} : { environment: checkEnvironment }),
+      loopGuard: () => readLoopGuard(
+        store,
+        input,
+        { contractRevision: contract.revision, contentDigest: contract.contentDigest },
+        { epoch: assignmentEpoch },
+      ),
     });
-    checks.push(record);
-    if (!record.complete) break;
-  }
-  const afterFullState = await captureState(home, workspace);
-  if ("failure" in afterFullState) return afterFullState.failure;
-  if (!candidateMatches(baseline, afterFullState.state)) {
-    return await persistFailure("blocked", "CANDIDATE_CHANGED", {
-      detail: "Candidate changed during full check recheck",
-      current: false,
-      review,
-      reviewerAttemptId: assignment.attemptId,
-    });
+    if (outcome.record !== undefined) checks.push(outcome.record);
+    if (outcome.kind === "candidate-changed") {
+      return await persistFailure("blocked", "CANDIDATE_CHANGED", {
+        detail: outcome.detail,
+        current: false,
+        review,
+        reviewerAttemptId: assignment.attemptId,
+      });
+    }
+    if (outcome.kind === "guard") {
+      if (!outcome.persist) return outcome.failure;
+      return await persistFailure(
+        "blocked",
+        outcome.failure.reason === "CONTRACT_CHANGED"
+          ? "CONTRACT_CHANGED"
+          : outcome.failure.reason === "STALE_EPOCH"
+            ? "STALE_EPOCH"
+            : "LOOP_NOT_ACTIVE",
+        {
+          detail: outcome.failure.detail,
+          current: false,
+          review,
+          reviewerAttemptId: assignment.attemptId,
+        },
+      );
+    }
+    if (outcome.kind === "materialize-failed") {
+      return await persistFailure("failed", "GIT_FAILED", {
+        detail: outcome.detail,
+        review,
+        reviewerAttemptId: assignment.attemptId,
+      });
+    }
+    if (!outcome.record.complete) break;
   }
   const fullIncomplete = checks.find((item) => item.scope === "full" && !item.complete);
   if (fullIncomplete !== undefined) {
@@ -2448,6 +2641,7 @@ export async function verifyCandidate(
     current: true,
     complete: true,
     targetCheckIds,
+    ...(checkSecrets.length === 0 ? {} : { redactionSecrets: checkSecrets }),
   });
   if (persisted.record === undefined) {
     const code = isRecord(persisted.error) && typeof persisted.error.code === "string"

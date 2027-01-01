@@ -266,7 +266,7 @@ function makeHarness(): DaemonHarness {
   return harness;
 }
 
-function makeWorkerResources(home: DaemonHome, port: number): void {
+function makeWorkerResources(home: DaemonHome, port: number, authKey = "sk-chaos-secret-123456"): void {
   const resourceDir = join(home.home, "worker", ".looper", "worker");
   mkdirSync(join(home.home, "worker", ".looper"), { recursive: true, mode: 0o700 });
   mkdirSync(resourceDir, { recursive: true, mode: 0o700 });
@@ -282,7 +282,7 @@ function makeWorkerResources(home: DaemonHome, port: number): void {
       compaction: { enabled: false, reserveTokens: 100, keepRecentTokens: 50 },
       thinkingLevel: "off",
     }],
-    ["auth.json", { fixture: { type: "api_key", key: "sk-chaos-secret-123456" } }],
+    ["auth.json", { fixture: { type: "api_key", key: authKey } }],
     ["models.json", {
       providers: {
         fixture: {
@@ -346,14 +346,16 @@ async function makeFixture(options: {
   readonly handler: RouteHandler;
   readonly contract?: string;
   readonly dirty?: (repo: GitRepoFixture) => void;
+  readonly authKey?: string;
+  readonly files?: Readonly<Record<string, string>>;
 }): Promise<LoopFixture> {
   const server = await createSyntheticServer(options.handler);
   const repo = createGitRepoFixture({
-    initialFiles: { "value.txt": "broken\n", "README.md": "fixture\n" },
+    initialFiles: options.files ?? { "value.txt": "broken\n", "README.md": "fixture\n" },
   });
   options.dirty?.(repo);
   const home = makeHarness().createHome();
-  makeWorkerResources(home, server.port);
+  makeWorkerResources(home, server.port, options.authKey);
   const contractPath = join(repo.root, "contract.yaml");
   writeFileSync(contractPath, options.contract ?? makeContract());
   const fixture: LoopFixture = {
@@ -1769,6 +1771,132 @@ describe("controls, races and recovery", () => {
       verify.close();
     }
   }, 30_000);
+
+  test("R4: ignored-only check input cannot complete a loop and opaque check output never persists", async () => {
+    const opaque = "opaqueChaosCanary918273645";
+    let emitted = false;
+    const handler: RouteHandler = (request) => {
+      if (isReviewerRequest(request)) return approvedReviewerResponse(request);
+      if (!hasToolResult(request)) {
+        if (!emitted) {
+          emitted = true;
+          return {
+            kind: "toolCalls",
+            calls: [
+              {
+                name: "write",
+                arguments: JSON.stringify({ path: "ignored-input.txt", content: "fixed\n" }),
+              },
+              {
+                name: "edit",
+                arguments: JSON.stringify({
+                  path: "value.txt",
+                  edits: [{ oldText: "broken\n", newText: "fixed\n" }],
+                }),
+              },
+            ],
+            usage: { prompt: 25, completion: 8 },
+          };
+        }
+        return { kind: "text", text: "Already fixed", usage: { prompt: 25, completion: 5 } };
+      }
+      return { kind: "text", text: "Fixed", usage: { prompt: 25, completion: 5 } };
+    };
+    const fixture = await makeFixture({
+      handler,
+      authKey: opaque,
+      files: {
+        "value.txt": "broken\n",
+        "README.md": "fixture\n",
+        ".gitignore": "ignored-input.txt\n",
+      },
+    });
+    // The write tool is an allowed M1 worker tool; enable it for this
+    // fixture before any preview binds the worker configuration.
+    const resourcesPath = join(
+      fixture.home.home, "worker", ".looper", "worker", "resources.json",
+    );
+    const resources = JSON.parse(readFileSync(resourcesPath, "utf8")) as {
+      tools: { worker: string[]; reviewer: string[] };
+    };
+    resources.tools.worker = ["read", "edit", "write"];
+    writeFileSync(resourcesPath, JSON.stringify(resources, null, 2), { mode: 0o600 });
+    chmodSync(resourcesPath, 0o600);
+    const secretFile = join(fixture.repo.root, "check-secret.txt");
+    writeFileSync(secretFile, `${opaque}\n`);
+    const checkScript = [
+      "const fs = require('fs');",
+      `const leakedValue = fs.readFileSync(${JSON.stringify(secretFile)}, 'utf8');`,
+      "process.stdout.write(leakedValue);",
+      "process.stderr.write(leakedValue);",
+      "let ok = false;",
+      "try { ok = fs.readFileSync('value.txt', 'utf8').trim() === 'fixed' && fs.readFileSync('ignored-input.txt', 'utf8').trim() === 'fixed'; } catch { ok = false; }",
+      "process.exit(ok ? 0 : 1);",
+    ].join(" ");
+    const contractPath = join(fixture.repo.root, "contract-r4.yaml");
+    writeFileSync(contractPath, makeContract({ checkScript }));
+    const primaryBefore = fixture.repo.snapshotSource();
+    const daemon = startDaemonProcess(fixture.home);
+    await daemon.ready;
+    const client = await connectClient(fixture.home);
+    const source = { kind: "yaml" as const, content: readFileSync(contractPath, "utf8") };
+    const preview = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    });
+    const started = await client.startLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+      confirmedDigest: preview.contentDigest,
+      configDigest: preview.configDigest!,
+      confirm: true,
+    });
+    const final = await waitForLoop(
+      client,
+      started.loopId,
+      (value) => value.observed === "blocked" || value.observed === "completed",
+      45_000,
+    );
+    expect(final.observed, JSON.stringify(final)).toBe("blocked");
+    expect(final.commit).toBeNull();
+    expect(fixture.server.requests.some(isReviewerRequest)).toBe(false);
+    await client.close().catch(() => undefined);
+    await daemon.stop("SIGTERM");
+    const store = openStore(fixture.home.home, { clock: () => new Date() });
+    let workspacePath = "";
+    let branchRef = "";
+    let baseSha = "";
+    try {
+      const evidence = store.listEvidence({ loopId: started.loopId });
+      expect(evidence.length).toBeGreaterThan(0);
+      for (const record of evidence) {
+        expect(record.decision).toBe("failed");
+        expect(JSON.stringify(record)).not.toContain(opaque);
+        for (const item of record.checks) {
+          expect(item.stdout ?? "").not.toContain(opaque);
+          expect(item.stderr ?? "").not.toContain(opaque);
+          expect(item.stdout ?? "").toContain("[REDACTED]");
+          expect(item.stderr ?? "").toContain("[REDACTED]");
+        }
+      }
+      const workspace = store.listWorkspaces({ loopId: started.loopId }, 10)[0]!;
+      workspacePath = workspace.worktreePath;
+      branchRef = workspace.branchRef;
+      baseSha = workspace.baseSha;
+    } finally {
+      store.close();
+    }
+    for (const file of [fixture.home.dbPath, `${fixture.home.dbPath}-wal`]) {
+      if (!existsSync(file)) continue;
+      expect(readFileSync(file).includes(Buffer.from(opaque, "utf8"))).toBe(false);
+    }
+    // Candidate and ignored worker data stay visible in the worktree; no
+    // daemon commit was created and HEAD never moved from the base.
+    expect(readFileSync(join(workspacePath, "value.txt"), "utf8")).toBe("fixed\n");
+    expect(readFileSync(join(workspacePath, "ignored-input.txt"), "utf8")).toBe("fixed\n");
+    expect(fixture.repo.git(["rev-parse", branchRef]).stdout.trim()).toBe(baseSha);
+    expect(fixture.repo.snapshotSource()).toEqual(primaryBefore);
+  }, 60_000);
 });
 
 function workerAttemptId(loopId: string, fixture: LoopFixture): string {

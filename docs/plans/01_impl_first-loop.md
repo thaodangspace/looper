@@ -178,6 +178,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/integration/cli.test.ts 
 
 ## Phase R3 — Contain tools and bound verification teardown
 
+Locked at: 6ea82138fe24d55242a41898bc9f57007975e57f — 2027-01-01
+
 Objective: prevent orphan writers, unsafe signaling and retry on unproven check containment (ONE3/4, I03/05/07). Read [worker runtime](../architecture/worker-runtime.md) and [invariants](../quality/invariants.md).
 
 Files: `P/daemon/src/{verify,workers,runner,controls}.ts`, `P/worker/src/{resources,pi-adapter}.ts`, `tests/integration/{verification,pi-adapter,first-loop}.test.ts`, `tests/chaos/{worker,controls}.test.ts`, `docs/architecture/worker-runtime.md`.

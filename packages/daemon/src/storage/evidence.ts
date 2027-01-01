@@ -106,6 +106,12 @@ export interface RecordEvidenceInput {
   readonly checks: readonly EvidenceCheckRecord[];
   readonly review?: ReviewEvidenceRecord | null;
   readonly targetCheckIds?: readonly string[];
+  /**
+   * Literal configured secrets to redact from captured text before storage.
+   * Callers must never include this in a durable receipt payload; it is
+   * consumed only while normalizing this record and is never stored.
+   */
+  readonly redactionSecrets?: readonly string[];
 }
 
 export interface EvidenceFilter {
@@ -259,11 +265,18 @@ function assertDigest(value: unknown, label: string): string {
   return value;
 }
 
-function sanitizeCapture(value: unknown, label: string): string | undefined {
+function sanitizeCapture(
+  value: unknown,
+  label: string,
+  secrets?: readonly string[],
+): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string") throw new StorageInputError(`Invalid ${label}`);
   const clean = value.replace(/\u0000/g, "");
-  return redactBoundedText(clean, { maxBytes: MAX_EVIDENCE_CAPTURE_BYTES });
+  return redactBoundedText(clean, {
+    maxBytes: MAX_EVIDENCE_CAPTURE_BYTES,
+    ...(secrets === undefined ? {} : { secrets }),
+  });
 }
 
 function normalizeReason(value: unknown): string {
@@ -277,7 +290,11 @@ function normalizeReason(value: unknown): string {
   return cleaned.slice(0, MAX_EVIDENCE_REASON_BYTES);
 }
 
-function normalizeCriteria(value: unknown, label: string): readonly ReviewCriteriaResult[] {
+function normalizeCriteria(
+  value: unknown,
+  label: string,
+  secrets?: readonly string[],
+): readonly ReviewCriteriaResult[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 64) {
     throw new StorageInputError(`Invalid ${label}`);
   }
@@ -290,7 +307,7 @@ function normalizeCriteria(value: unknown, label: string): readonly ReviewCriter
     const complete = assertBoolean(record.complete, `${label} complete`);
     let note: string | undefined;
     if (record.note !== undefined) {
-      note = sanitizeCapture(record.note, `${label} note`);
+      note = sanitizeCapture(record.note, `${label} note`, secrets);
       if (note === undefined || Buffer.byteLength(note, "utf8") > 512) {
         throw new StorageInputError(`Invalid ${label} note`);
       }
@@ -305,7 +322,11 @@ function normalizeCriteria(value: unknown, label: string): readonly ReviewCriter
   });
 }
 
-function normalizeFindings(value: unknown, label: string): readonly string[] | undefined {
+function normalizeFindings(
+  value: unknown,
+  label: string,
+  secrets?: readonly string[],
+): readonly string[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || value.length > 16) {
     throw new StorageInputError(`Invalid ${label}`);
@@ -314,7 +335,10 @@ function normalizeFindings(value: unknown, label: string): readonly string[] | u
     if (typeof item !== "string" || item.length === 0 || item.length > 1024) {
       throw new StorageInputError(`Invalid ${label}`);
     }
-    const clean = redactBoundedText(item.replace(/\u0000/g, ""), { maxBytes: 256 });
+    const clean = redactBoundedText(item.replace(/\u0000/g, ""), {
+      maxBytes: 256,
+      ...(secrets === undefined ? {} : { secrets }),
+    });
     if (clean.length === 0 || CONTROL.test(clean)) {
       throw new StorageInputError(`Invalid ${label}`);
     }
@@ -322,7 +346,7 @@ function normalizeFindings(value: unknown, label: string): readonly string[] | u
   });
 }
 
-function normalizeCheck(value: unknown): EvidenceCheckRecord {
+function normalizeCheck(value: unknown, secrets?: readonly string[]): EvidenceCheckRecord {
   const record = assertObject(value, "check evidence", CHECK_KEYS);
   if (typeof record.id !== "string" || !/^[a-zA-Z0-9._:-]{1,128}$/.test(record.id) ||
       (record.scope !== "targeted" && record.scope !== "full") ||
@@ -350,8 +374,8 @@ function normalizeCheck(value: unknown): EvidenceCheckRecord {
   for (const flag of ["timedOut", "missingBinary", "truncated"] as const) {
     if (record[flag] !== undefined) flags[flag] = assertBoolean(record[flag], `check ${flag}`);
   }
-  const stdout = sanitizeCapture(record.stdout, "check stdout");
-  const stderr = sanitizeCapture(record.stderr, "check stderr");
+  const stdout = sanitizeCapture(record.stdout, "check stdout", secrets);
+  const stderr = sanitizeCapture(record.stderr, "check stderr", secrets);
   return {
     id: record.id,
     scope: record.scope as EvidenceCheckScope,
@@ -373,7 +397,7 @@ function normalizeCheck(value: unknown): EvidenceCheckRecord {
   };
 }
 
-function normalizeReview(value: unknown): ReviewEvidenceRecord | null {
+function normalizeReview(value: unknown, secrets?: readonly string[]): ReviewEvidenceRecord | null {
   if (value === undefined || value === null) return null;
   const record = assertObject(value, "review evidence", REVIEW_KEYS);
   const independent = assertBoolean(record.independent, "review independent");
@@ -390,8 +414,8 @@ function normalizeReview(value: unknown): ReviewEvidenceRecord | null {
     throw new StorageInputError("Invalid review verdict");
   }
   const complete = assertBoolean(record.complete, "review complete");
-  const criteria = normalizeCriteria(record.criteria, "review criteria");
-  const findings = normalizeFindings(record.findings, "review findings");
+  const criteria = normalizeCriteria(record.criteria, "review criteria", secrets);
+  const findings = normalizeFindings(record.findings, "review findings", secrets);
   return {
     independent,
     reviewerId: record.reviewerId,
@@ -411,7 +435,7 @@ function normalizeReview(value: unknown): ReviewEvidenceRecord | null {
 function mapEvidenceRow(row: Record<string, unknown>): EvidenceRecord {
   const checksRaw = JSON.parse(String(row.checks_json)) as unknown;
   if (!Array.isArray(checksRaw)) throw new Error("Stored evidence checks are invalid");
-  const checks = checksRaw.map(normalizeCheck);
+  const checks = checksRaw.map((item) => normalizeCheck(item));
   const acceptanceRaw = JSON.parse(String(row.acceptance_json)) as unknown;
   if (!Array.isArray(acceptanceRaw)) throw new Error("Stored evidence acceptance is invalid");
   const acceptance: GoalAcceptanceEvidence[] = acceptanceRaw.map((item) => {
@@ -747,7 +771,7 @@ function recordEvidence(
     "evidenceId", "workspaceId", "loopId", "runId", "taskId", "workerAttemptId",
     "workerId", "contractRevision", "contentDigest", "baseSha", "headSha",
     "subjectDigest", "snapshotDigest", "requestDigest", "current", "complete",
-    "changed", "checks", "review", "targetCheckIds",
+    "changed", "checks", "review", "targetCheckIds", "redactionSecrets",
   ]);
   assertId(record.evidenceId, "evidence id");
   assertId(record.workspaceId, "workspace id");
@@ -777,9 +801,19 @@ function recordEvidence(
     }
     workerId = record.workerId;
   }
+  let redactionSecrets: readonly string[] | undefined;
+  if (record.redactionSecrets !== undefined) {
+    if (!Array.isArray(record.redactionSecrets) || record.redactionSecrets.length > 64 ||
+        record.redactionSecrets.some((secret) =>
+          typeof secret !== "string" || secret.length === 0 ||
+          Buffer.byteLength(secret, "utf8") > 32768)) {
+      throw new StorageInputError("Invalid evidence redaction secrets");
+    }
+    redactionSecrets = Object.freeze([...record.redactionSecrets] as string[]);
+  }
   if (!Array.isArray(record.checks)) throw new StorageInputError("Invalid check evidence list");
-  const checks = record.checks.map(normalizeCheck);
-  const review = normalizeReview(record.review);
+  const checks = record.checks.map((item) => normalizeCheck(item, redactionSecrets));
+  const review = normalizeReview(record.review, redactionSecrets);
   let targetCheckIds: readonly string[] | undefined;
   if (record.targetCheckIds !== undefined) {
     if (!Array.isArray(record.targetCheckIds) ||
@@ -823,6 +857,9 @@ function recordEvidence(
   if (baseSha !== workspace.baseSha || baseSha !== contractRecord.contract.baseSha) {
     throw new StorageInputError("Evidence base does not match the workspace contract");
   }
+  if (headSha !== baseSha) {
+    throw new StorageInputError("Evidence head is not the authorized base commit");
+  }
   if (review !== null) {
     const reviewerAttempt = backend.loops.getAttempt(review.reviewerAttemptId);
     if (
@@ -862,7 +899,10 @@ function recordEvidence(
   const reason = evaluation.ok ? undefined : evaluation.reason;
   const detail = evaluation.ok
     ? undefined
-    : redactBoundedText(evaluation.detail, { maxBytes: MAX_EVIDENCE_REASON_BYTES });
+    : redactBoundedText(evaluation.detail, {
+      maxBytes: MAX_EVIDENCE_REASON_BYTES,
+      ...(redactionSecrets === undefined ? {} : { secrets: redactionSecrets }),
+    });
   const acceptance = evaluation.ok ? evaluation.acceptance : Object.freeze([]);
   const timestamp = backend.now();
   const stored: EvidenceRecord = {
@@ -977,6 +1017,9 @@ function journalCommit(
   }
   if (!evidence.current || !evidence.complete) {
     throw new StorageInputError("Commit evidence is not current and complete");
+  }
+  if (evidence.headSha !== workspace.baseSha) {
+    throw new StorageInputError("Commit evidence head is not the authorized base commit");
   }
   const loop = backend.loops.getLoop(workspace.loopId);
   if (loop === undefined) throw new StorageInputError("Commit loop was not found");

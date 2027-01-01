@@ -51,7 +51,7 @@ export type {
   UsageReceiptStatus,
 } from "./storage/ledger.js";
 export {
-  DEFAULT_BOUNDED_TEXT_BYTES, REDACTED, redactBoundedText, redactText,
+  DEFAULT_BOUNDED_TEXT_BYTES, REDACTED, collectConfiguredSecrets, redactBoundedText, redactText,
   type RedactionOptions,
 } from "./redaction.js";
 export {

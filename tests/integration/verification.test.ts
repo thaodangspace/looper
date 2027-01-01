@@ -1,5 +1,5 @@
 import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
+  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,7 +12,7 @@ import type { WorkerUsageMessage } from "@looper/protocol";
 import {
   STORE_MIGRATIONS, STORE_SCHEMA_VERSION, captureCandidateState, commitVerifiedTree,
   ensureWorkspace, executeVerificationCheck, openStore, readWorkspaceFacts,
-  recheckVerifiedCommit, runGit,
+  recheckVerifiedCommit, redactText, runGit,
   verifyCandidate,
   type Store, type StoreFaults,
   type ReviewerExecutorRequest, type VerifyCandidateInput,
@@ -1282,7 +1282,9 @@ describe("independent verification evidence gate", () => {
       current: false,
     });
     expect(changed.store.getAttempt("reviewer-attempt-1")).toBeUndefined();
-    expect(existsSync(join(changed.worktreePath, "mutated.txt"))).toBe(true);
+    // The mutation landed in the isolated check copy and was detected there;
+    // the deliverable worktree itself was never modified by the check.
+    expect(existsSync(join(changed.worktreePath, "mutated.txt"))).toBe(false);
   }, 15_000);
 
   test("rejects reviewer rejection and unmet acceptance criteria without success", async () => {
@@ -2158,6 +2160,506 @@ describe("independent verification evidence gate", () => {
     expect(upgraded.getEvidence("missing")).toBeUndefined();
     expect(upgraded.getCommitOperation("missing")).toBeUndefined();
   });
+
+  test("R4: rejects a modify/test/restore check sequence and never certifies transient content", async () => {
+    const markerRoot = mkdtempSync(join(tmpdir(), "looper-r4-sequence-"));
+    const unitRuns = join(markerRoot, "unit-runs.txt");
+    try {
+      const prepared = await prepare({
+        checks: [
+          check("mutate", "require('node:fs').writeFileSync('a.txt', 'fixed\\n')"),
+          check("unit", `require('node:fs').appendFileSync(${JSON.stringify(unitRuns)}, 'run\\n'); process.exit(require('node:fs').readFileSync('a.txt', 'utf8').trim() === 'fixed' ? 0 : 1)`),
+          check("restore", "require('node:fs').writeFileSync('a.txt', 'base a\\n')"),
+        ],
+      });
+      const result = await verifyCandidate(
+        prepared.store,
+        prepared.home.home,
+        reviewerInput(prepared),
+        { reviewerExecutor: unreachableExecutor() },
+      );
+      expect(result).toMatchObject({
+        ok: false,
+        decision: "blocked",
+        reason: "CANDIDATE_CHANGED",
+        evidenceId: "evidence-1",
+      });
+      if (result.ok) throw new Error("sequence must not pass");
+      expect(result.detail).toContain("mutated its isolated candidate copy");
+      // Only the mutating check ran; the test and restore checks never saw
+      // transient content, and no reviewer was dispatched.
+      expect(result.checks).toHaveLength(1);
+      expect(result.checks?.[0]).toMatchObject({ id: "mutate", status: "passed", complete: true });
+      expect(existsSync(unitRuns)).toBe(false);
+      expect(prepared.store.getAttempt("reviewer-attempt-1")).toBeUndefined();
+      expect(prepared.store.getEvidence("evidence-1")).toMatchObject({
+        decision: "failed",
+        reason: "STALE_EVIDENCE",
+        current: false,
+      });
+      expect(readFileSync(join(prepared.worktreePath, "a.txt"), "utf8")).toBe("base a\n");
+      expect(await commitVerifiedTree(prepared.store, prepared.home.home, {
+        operationId: "commit-sequence",
+        workspaceId: "ws-1",
+        evidenceId: "evidence-1",
+      })).toMatchObject({ status: "blocked", reason: "EVIDENCE_NOT_PASSED" });
+    } finally {
+      rmSync(markerRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("R4: ignored inputs cannot make a check pass, while irrelevant ignored files do not block the exact tree", async () => {
+    const ignoredOnly = await prepare({
+      initialFiles: {
+        ".gitignore": "ignored-input.txt\n",
+        "README.md": "initial\n",
+        "a.txt": "broken\n",
+      },
+      edits: (worktreePath) => {
+        worktreeWrite(worktreePath, "ignored-input.txt", "fixed\n");
+      },
+      checks: [check("unit", "let ok = false; try { ok = require('node:fs').readFileSync('ignored-input.txt', 'utf8').trim() === 'fixed'; } catch { ok = false; } process.exit(ok ? 0 : 1)")],
+    });
+    const ignoredResult = await verifyCandidate(
+      ignoredOnly.store,
+      ignoredOnly.home.home,
+      reviewerInput(ignoredOnly),
+      { reviewerExecutor: unreachableExecutor() },
+    );
+    expect(ignoredResult).toMatchObject({
+      ok: false,
+      decision: "failed",
+      reason: "CHECK_FAILED",
+      evidenceId: "evidence-1",
+    });
+    expect(ignoredOnly.store.getEvidence("evidence-1")?.checks[0]).toMatchObject({
+      status: "failed",
+      complete: true,
+    });
+    expect(ignoredOnly.store.getAttempt("reviewer-attempt-1")).toBeUndefined();
+    // Ignored worker data is preserved in place, never deleted or delivered.
+    expect(readFileSync(join(ignoredOnly.worktreePath, "ignored-input.txt"), "utf8")).toBe("fixed\n");
+    expect(readFileSync(join(ignoredOnly.worktreePath, "a.txt"), "utf8")).toBe("broken\n");
+
+    const positive = await prepare({
+      initialFiles: {
+        ".gitignore": "ignored-input.txt\n",
+        "README.md": "initial\n",
+        "a.txt": "broken\n",
+      },
+      edits: (worktreePath) => {
+        worktreeWrite(worktreePath, "a.txt", "fixed\n");
+        worktreeWrite(worktreePath, "ignored-input.txt", "fixed\n");
+      },
+      checks: [check("unit", "process.exit(require('node:fs').readFileSync('a.txt', 'utf8').trim() === 'fixed' ? 0 : 1)")],
+    });
+    const positiveBinding = await bindingFor(positive);
+    const positiveResult = expectSuccess(await verifyCandidate(
+      positive.store,
+      positive.home.home,
+      reviewerInput(positive),
+      { reviewerExecutor: approve(positiveBinding) },
+    ));
+    expect(positiveResult.changed).toBe(true);
+    const committed = await commitVerifiedTree(positive.store, positive.home.home, {
+      operationId: "commit-ignored-positive",
+      workspaceId: "ws-1",
+      evidenceId: positiveResult.evidenceId,
+    });
+    expect(committed.status, JSON.stringify(committed)).toBe("committed");
+    const tree = await runGit({ cwd: positive.worktreePath, args: ["ls-tree", "-r", "--name-only", "HEAD"] });
+    expect(tree.stdout).toContain("a.txt");
+    expect(tree.stdout).not.toContain("ignored-input.txt");
+    expect(readFileSync(join(positive.worktreePath, "ignored-input.txt"), "utf8")).toBe("fixed\n");
+  }, 30_000);
+
+  test("R4: worker-created commits are rejected before verification and never labeled unchanged", async () => {
+    const markerRoot = mkdtempSync(join(tmpdir(), "looper-r4-workercommit-"));
+    const marker = join(markerRoot, "check-runs.txt");
+    try {
+      const changed = await prepare({
+        edits: (worktreePath) => {
+          worktreeWrite(worktreePath, "a.txt", "worker change\n");
+        },
+        checks: [check("unit", `require('node:fs').appendFileSync(${JSON.stringify(marker)}, 'run\\n')`)],
+      });
+      await worktreeGit(changed.worktreePath, [
+        "-c", "user.name=Worker", "-c", "user.email=worker@example.invalid",
+        "commit", "-a", "-m", "worker-created commit",
+      ]);
+      const workspace = changed.store.getWorkspace("ws-1")!;
+      const relaxed = await captureCandidateState(changed.home.home, workspace);
+      expect(relaxed.headSha).not.toBe(changed.contract.baseSha);
+      await expect(captureCandidateState(changed.home.home, workspace, {
+        requireBaseHead: true,
+      })).rejects.toMatchObject({ reason: "WORKSPACE_MISMATCH" });
+      const changedResult = await verifyCandidate(
+        changed.store,
+        changed.home.home,
+        reviewerInput(changed),
+        { reviewerExecutor: unreachableExecutor() },
+      );
+      expect(changedResult).toMatchObject({
+        ok: false,
+        decision: "blocked",
+        reason: "WORKSPACE_INVALID",
+      });
+      if (changedResult.ok) throw new Error("worker commit must not verify");
+      expect(changedResult.detail).toContain("authorized base");
+      expect(existsSync(marker)).toBe(false);
+      expect(changed.store.listEvidence()).toEqual([]);
+      expect(changed.store.getAttempt("reviewer-attempt-1")).toBeUndefined();
+
+      const empty = await prepare();
+      await worktreeGit(empty.worktreePath, [
+        "-c", "user.name=Worker", "-c", "user.email=worker@example.invalid",
+        "commit", "--allow-empty", "-m", "worker empty commit",
+      ]);
+      const workerHead = (await runGit({
+        cwd: empty.worktreePath,
+        args: ["rev-parse", "HEAD"],
+      })).stdout.trim();
+      expect(workerHead).not.toBe(empty.contract.baseSha);
+      const emptyResult = await verifyCandidate(
+        empty.store,
+        empty.home.home,
+        reviewerInput(empty),
+        { reviewerExecutor: unreachableExecutor() },
+      );
+      expect(emptyResult).toMatchObject({
+        ok: false,
+        decision: "blocked",
+        reason: "WORKSPACE_INVALID",
+      });
+      expect(empty.store.listEvidence()).toEqual([]);
+      // Storage refuses to record evidence bound to a moved HEAD, so no
+      // journaled commit can ever report such a tree as unchanged.
+      expect(() => empty.store.applyOnce("evidence", "r4-worker-head", {
+        evidenceId: "r4-worker-head",
+      }, (ctx) => ctx.recordEvidence({
+        evidenceId: "r4-worker-head",
+        workspaceId: "ws-1",
+        loopId: "loop-1",
+        runId: "run-1",
+        taskId: "task-1",
+        workerAttemptId: "worker-attempt-1",
+        workerId: "worker-1",
+        contractRevision: 1,
+        contentDigest: empty.contract.contentDigest,
+        baseSha: empty.contract.baseSha,
+        headSha: workerHead,
+        subjectDigest: "a".repeat(40),
+        snapshotDigest: "b".repeat(64),
+        requestDigest: "c".repeat(64),
+        current: true,
+        complete: true,
+        changed: false,
+        checks: [],
+        review: null,
+      }))).toThrow(/authorized base/);
+      expect(empty.store.getEvidence("r4-worker-head")).toBeUndefined();
+    } finally {
+      rmSync(markerRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("R4: external mutation of the original worktree during a check blocks before the reviewer", async () => {
+    const barrierRoot = mkdtempSync(join(tmpdir(), "looper-r4-external-"));
+    try {
+      const startedFile = join(barrierRoot, "started.txt");
+      const releaseFile = join(barrierRoot, "release.txt");
+      const script = [
+        "const fs=require('node:fs');",
+        `fs.writeFileSync(${JSON.stringify(startedFile)}, 'started');`,
+        "const t=setInterval(()=>{",
+        `if(fs.existsSync(${JSON.stringify(releaseFile)})){clearInterval(t);process.exit(0);}`,
+        "},5);",
+      ].join("");
+      const prepared = await prepare({
+        edits: (worktreePath) => {
+          worktreeWrite(worktreePath, "a.txt", "worker edit\n");
+        },
+        checks: [{ id: "unit", argv: [NODE, "-e", script], timeoutMs: 10_000 }],
+      });
+      const verification = verifyCandidate(
+        prepared.store,
+        prepared.home.home,
+        reviewerInput(prepared),
+        { reviewerExecutor: unreachableExecutor() },
+      );
+      for (let attempt = 0; attempt < 500 && !existsSync(startedFile); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(existsSync(startedFile)).toBe(true);
+      worktreeWrite(prepared.worktreePath, "a.txt", "external mutation\n");
+      writeFileSync(releaseFile, "release");
+      const result = await verification;
+      expect(result).toMatchObject({
+        ok: false,
+        decision: "blocked",
+        reason: "CANDIDATE_CHANGED",
+        evidenceId: "evidence-1",
+      });
+      if (result.ok) throw new Error("external mutation must block");
+      expect(result.detail).toContain("during targeted check");
+      expect(result.checks).toHaveLength(1);
+      expect(prepared.store.getAttempt("reviewer-attempt-1")).toBeUndefined();
+      expect(prepared.store.getEvidence("evidence-1")).toMatchObject({
+        decision: "failed",
+        current: false,
+      });
+      expect(readFileSync(join(prepared.worktreePath, "a.txt"), "utf8"))
+        .toBe("external mutation\n");
+    } finally {
+      rmSync(barrierRoot, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("R4: literal secrets are redacted across chunk splits and truncation boundaries in both streams", async () => {
+    const opaque = "opaqueCanaryValue918273645";
+    expect(redactText(opaque)).toBe(opaque);
+    const prepared = await prepare();
+    const binding = await bindingFor(prepared);
+    const runCheck = (script: string) => executeVerificationCheck({
+      check: { id: "unit", argv: [NODE, "-e", script], timeoutMs: 5_000 },
+      scope: "targeted",
+      binding,
+      cwd: prepared.worktreePath,
+      secrets: [opaque],
+    });
+    const splitScript = [
+      "const fs = require('node:fs');",
+      `const secret = ${JSON.stringify(opaque)};`,
+      "fs.writeSync(1, secret.slice(0, 9));",
+      "fs.writeSync(2, secret.slice(0, 13));",
+      "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);",
+      "fs.writeSync(1, secret.slice(9) + '\\n');",
+      "fs.writeSync(2, secret.slice(13) + '\\n');",
+      "process.exit(3);",
+    ].join(" ");
+    const split = await runCheck(splitScript);
+    expect(split).toMatchObject({ status: "failed", exitCode: 3 });
+    expect(split.stdout).toContain("[REDACTED]");
+    expect(split.stderr).toContain("[REDACTED]");
+    expect(JSON.stringify(split)).not.toContain(opaque);
+
+    const straddleScript = [
+      "const fs = require('node:fs');",
+      `const secret = ${JSON.stringify(opaque)};`,
+      "fs.writeSync(1, 'x'.repeat(4070) + secret + 'y'.repeat(200));",
+      "fs.writeSync(2, 'e'.repeat(4070) + secret + 'z'.repeat(200));",
+      "process.exit(0);",
+    ].join(" ");
+    const straddle = await runCheck(straddleScript);
+    expect(straddle.status).toBe("passed");
+    expect(straddle.truncated).toBe(true);
+    for (const stream of [straddle.stdout!, straddle.stderr!]) {
+      expect(Buffer.byteLength(stream, "utf8")).toBeLessThanOrEqual(4096);
+      expect(stream).not.toContain(opaque);
+      expect(stream).not.toContain(opaque.slice(0, 20));
+      expect(stream).toContain("[REDACTED]");
+    }
+    const beyond = await runCheck([
+      "const fs = require('node:fs');",
+      `const secret = ${JSON.stringify(opaque)};`,
+      "fs.writeSync(1, 'x'.repeat(6000) + secret);",
+      "process.exit(0);",
+    ].join(" "));
+    expect(beyond.truncated).toBe(true);
+    expect(Buffer.byteLength(beyond.stdout!, "utf8")).toBeLessThanOrEqual(4096);
+    expect(beyond.stdout).not.toContain(opaque);
+    expect(beyond.stdout).not.toContain(opaque.slice(0, 8));
+  }, 30_000);
+
+  test("R4: JSON-escaped secrets straddling the truncation boundary and at stream start do not leak prefixes", async () => {
+    // Quote (34) + backslash (92): each raw byte escapes to two bytes, so
+    // the JSON-escaped form (16384) is longer than the raw form (8192).
+    const quoteBackslashSecret = `${String.fromCharCode(34, 92)}`.repeat(4096);
+    const escapedSecret = JSON.stringify(quoteBackslashSecret).slice(1, -1);
+    expect(Buffer.byteLength(quoteBackslashSecret, "utf8")).toBe(8192);
+    expect(Buffer.byteLength(escapedSecret, "utf8")).toBe(16384);
+    expect(escapedSecret.length).toBeGreaterThan(quoteBackslashSecret.length);
+    const prepared = await prepare();
+    const binding = await bindingFor(prepared);
+    const runCheck = (script: string) => executeVerificationCheck({
+      check: { id: "unit", argv: [NODE, "-e", script], timeoutMs: 5_000 },
+      scope: "targeted",
+      binding,
+      cwd: prepared.worktreePath,
+      secrets: [quoteBackslashSecret],
+    });
+    const assertStreamClean = (stream: string | undefined): void => {
+      expect(stream).toBeDefined();
+      const text = stream!;
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(4096);
+      expect(text).not.toContain(quoteBackslashSecret);
+      expect(text).not.toContain(quoteBackslashSecret.slice(0, 64));
+      expect(text).not.toContain(escapedSecret.slice(0, 64));
+      expect(text).not.toContain(escapedSecret.slice(0, 256));
+      expect(text).not.toContain(escapedSecret.slice(-64));
+    };
+    const straddleScript = [
+      "const fs = require('node:fs');",
+      `const secret = ${JSON.stringify(quoteBackslashSecret)};`,
+      "const escaped = JSON.stringify(secret).slice(1, -1);",
+      "fs.writeSync(1, 'x'.repeat(4000) + secret + 'y'.repeat(500));",
+      "fs.writeSync(2, 'e'.repeat(4000) + escaped + 'z'.repeat(500));",
+      "process.exit(0);",
+    ].join(" ");
+    const straddle = await runCheck(straddleScript);
+    expect(straddle.status).toBe("passed");
+    expect(straddle.truncated).toBe(true);
+    assertStreamClean(straddle.stdout);
+    assertStreamClean(straddle.stderr);
+    expect(straddle.stdout).toContain("[REDACTED]");
+    expect(straddle.stderr).toContain("[REDACTED]");
+    const atStartScript = [
+      "const fs = require('node:fs');",
+      `const secret = ${JSON.stringify(quoteBackslashSecret)};`,
+      "const escaped = JSON.stringify(secret).slice(1, -1);",
+      "fs.writeSync(1, escaped + 'y'.repeat(500));",
+      "fs.writeSync(2, escaped + 'z'.repeat(500));",
+      "process.exit(0);",
+    ].join(" ");
+    const atStart = await runCheck(atStartScript);
+    expect(atStart.status).toBe("passed");
+    expect(atStart.truncated).toBe(true);
+    assertStreamClean(atStart.stdout);
+    assertStreamClean(atStart.stderr);
+    expect(atStart.stdout).toContain("[REDACTED]");
+    expect(atStart.stderr).toContain("[REDACTED]");
+    const oversizedEscapedSecret = `${String.fromCharCode(34, 92)}`.repeat(10_000);
+    expect(Buffer.byteLength(oversizedEscapedSecret, "utf8")).toBeLessThanOrEqual(32768);
+    expect(Buffer.byteLength(
+      JSON.stringify(oversizedEscapedSecret).slice(1, -1),
+      "utf8",
+    )).toBeGreaterThan(32768);
+    await expect(executeVerificationCheck({
+      check: { id: "unit", argv: [NODE, "-e", "process.exit(0)"], timeoutMs: 5_000 },
+      scope: "targeted",
+      binding,
+      cwd: prepared.worktreePath,
+      secrets: [oversizedEscapedSecret],
+    })).rejects.toBeInstanceOf(TypeError);
+  }, 30_000);
+
+  test("R4: auth-file secrets are redacted from evidence and persisted bytes on failure and success", async () => {
+    const opaque = "opaqueAuthCanary9182736450";
+    expect(redactText(opaque)).toBe(opaque);
+    const writeAuth = (home: TestHome): void => {
+      const dir = join(home.home, "worker", ".looper", "worker");
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const file = join(dir, "auth.json");
+      writeFileSync(file, JSON.stringify({
+        fixture: { type: "api_key", key: opaque },
+      }), { mode: 0o600 });
+      chmodSync(file, 0o600);
+    };
+    const scanDb = (dbPath: string): void => {
+      for (const file of [dbPath, `${dbPath}-wal`]) {
+        if (!existsSync(file)) continue;
+        expect(readFileSync(file).includes(Buffer.from(opaque, "utf8"))).toBe(false);
+      }
+    };
+    const leakRoot = mkdtempSync(join(tmpdir(), "looper-r4-leak-"));
+    const leakFile = join(leakRoot, "leak-source.txt");
+    writeFileSync(leakFile, `${opaque}\n`);
+    const failingPrepared = await prepare({
+      checks: [check("unit", `const s = require('node:fs').readFileSync(${JSON.stringify(leakFile)}, 'utf8'); process.stdout.write(s); process.stderr.write(s); process.exit(3)`)],
+    });
+    writeAuth(failingPrepared.home);
+    const failResult = await verifyCandidate(
+      failingPrepared.store,
+      failingPrepared.home.home,
+      reviewerInput(failingPrepared),
+      { reviewerExecutor: unreachableExecutor() },
+    );
+    expect(failResult).toMatchObject({ ok: false, reason: "CHECK_FAILED" });
+    expect(JSON.stringify(failResult)).not.toContain(opaque);
+    const failRecord = failingPrepared.store.getEvidence("evidence-1");
+    expect(failRecord?.checks[0]?.stdout).toContain("[REDACTED]");
+    expect(failRecord?.checks[0]?.stderr).toContain("[REDACTED]");
+    expect(JSON.stringify(failRecord)).not.toContain(opaque);
+    failingPrepared.store.close();
+    scanDb(failingPrepared.home.dbPath);
+
+    const passing = await prepare({
+      checks: [check("unit", `const s = require('node:fs').readFileSync(${JSON.stringify(leakFile)}, 'utf8'); process.stdout.write(s); process.stderr.write(s); process.exit(0)`)],
+    });
+    writeAuth(passing.home);
+    const passingBinding = await bindingFor(passing);
+    const passResult = expectSuccess(await verifyCandidate(
+      passing.store,
+      passing.home.home,
+      reviewerInput(passing),
+      { reviewerExecutor: approve(passingBinding) },
+    ));
+    for (const item of passResult.record.checks) {
+      expect(item.stdout ?? "").not.toContain(opaque);
+      expect(item.stderr ?? "").not.toContain(opaque);
+      expect(item.stdout ?? "").toContain("[REDACTED]");
+      expect(item.stderr ?? "").toContain("[REDACTED]");
+    }
+    expect(JSON.stringify(passResult.record)).not.toContain(opaque);
+    passing.store.close();
+    scanDb(passing.home.dbPath);
+    rmSync(leakRoot, { recursive: true, force: true });
+  }, 30_000);
+
+  test("R4: evidence storage redacts supplied literal secrets without persisting them in receipts", async () => {
+    const opaque = "opaqueStorageCanary9182736";
+    expect(redactText(opaque)).toBe(opaque);
+    const prepared = await prepare();
+    const stored = prepared.store.applyOnce("evidence", "r4-storage-secret", {
+      evidenceId: "r4-storage-secret",
+    }, (ctx) => ctx.recordEvidence({
+      evidenceId: "r4-storage-secret",
+      workspaceId: "ws-1",
+      loopId: "loop-1",
+      runId: "run-1",
+      taskId: "task-1",
+      workerAttemptId: "worker-attempt-1",
+      workerId: "worker-1",
+      contractRevision: 1,
+      contentDigest: prepared.contract.contentDigest,
+      baseSha: prepared.contract.baseSha,
+      headSha: prepared.contract.baseSha,
+      subjectDigest: "a".repeat(40),
+      snapshotDigest: "b".repeat(64),
+      requestDigest: "c".repeat(64),
+      current: true,
+      complete: true,
+      changed: true,
+      checks: [{
+        id: "unit",
+        scope: "targeted",
+        status: "failed",
+        complete: true,
+        contractRevision: 1,
+        contentDigest: prepared.contract.contentDigest,
+        baseSha: prepared.contract.baseSha,
+        subjectDigest: "a".repeat(40),
+        snapshotDigest: "b".repeat(64),
+        inputDigest: "d".repeat(64),
+        outputDigest: "e".repeat(64),
+        exitCode: 3,
+        stdout: opaque,
+        stderr: `${opaque} ${opaque}`,
+      }],
+      review: null,
+      redactionSecrets: [opaque],
+    })).result;
+    expect(stored.decision).toBe("failed");
+    expect(stored.checks[0]?.stdout).toContain("[REDACTED]");
+    expect(stored.checks[0]?.stdout).not.toContain(opaque);
+    expect(stored.checks[0]?.stderr).not.toContain(opaque);
+    expect(JSON.stringify(stored)).not.toContain(opaque);
+    prepared.store.close();
+    for (const file of [prepared.home.dbPath, `${prepared.home.dbPath}-wal`]) {
+      if (!existsSync(file)) continue;
+      expect(readFileSync(file).includes(Buffer.from(opaque, "utf8"))).toBe(false);
+    }
+  }, 30_000);
 });
 
 function unreachableExecutor(): (request: ReviewerExecutorRequest) => Promise<WorkerSettlement> {

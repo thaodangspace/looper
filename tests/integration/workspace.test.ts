@@ -1,7 +1,8 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
+  chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import {
@@ -10,7 +11,8 @@ import {
 } from "@looper/core";
 import {
   CheckpointError, MAX_HANDOFF_TEXT_BYTES, REDACTED, STORE_MIGRATIONS,
-  WorkspaceError, assertCheckpointRestorable, captureWorkspaceSnapshot, createSafeGitEnv,
+  WorkspaceError, assertCheckpointRestorable, captureCandidateState,
+  captureWorkspaceSnapshot, collectConfiguredSecrets, createSafeGitEnv,
   ensureWorkspace, openStore, previewGoal, readActiveCheckpoint, readCheckpoint,
   readCheckpointContent, readWorkspaceFacts, redactBoundedText, redactText,
   resolveRepository, runGit, runGitChecked, writeCheckpoint,
@@ -581,6 +583,89 @@ describe("checkpoint capture, restore safety and persistence", () => {
     expect(safeEnv.GIT_ALLOW_PROTOCOL).toBe("");
     expect(safeEnv.GIT_NO_LAZY_FETCH).toBe("1");
     expect(safeEnv.GIT_DIR).toBeUndefined();
+  });
+
+  test("R4: literal secret redaction precedes truncation, covers escaped forms, and loads only from the private auth file", () => {
+    const opaque = "opaqueCanaryValue918273645";
+    expect(redactText(opaque)).toBe(opaque);
+    const bothForms = redactText(
+      `a ${opaque} b ${JSON.stringify(opaque).slice(1, -1)} c`,
+      { secrets: [opaque] },
+    );
+    expect(bothForms).not.toContain(opaque);
+    expect(bothForms.match(/\[REDACTED\]/g)).toHaveLength(2);
+    const tricky = 'opaque"\\canary\\9182';
+    const escapedTricky = JSON.stringify(tricky).slice(1, -1);
+    const trickyOut = redactText(`x ${tricky} y ${escapedTricky} z`, { secrets: [tricky] });
+    expect(trickyOut).not.toContain(tricky);
+    expect(trickyOut).not.toContain(escapedTricky);
+    expect(trickyOut).toContain(REDACTED);
+    const bounded = redactBoundedText(
+      `${"x".repeat(4070)}${opaque}${"y".repeat(200)}`,
+      { maxBytes: 4096, secrets: [opaque] },
+    );
+    expect(Buffer.byteLength(bounded, "utf8")).toBeLessThanOrEqual(4096);
+    expect(bounded).not.toContain(opaque);
+    expect(bounded).not.toContain(opaque.slice(0, 20));
+    expect(bounded).toContain(REDACTED);
+
+    const home = makeHome();
+    expect(collectConfiguredSecrets(home.home)).toEqual([]);
+    const resourceDir = join(home.home, "worker", ".looper", "worker");
+    mkdirSync(resourceDir, { recursive: true, mode: 0o700 });
+    const authPath = join(resourceDir, "auth.json");
+    writeFileSync(authPath, JSON.stringify({
+      fixture: { type: "api_key", key: opaque },
+    }), { mode: 0o600 });
+    chmodSync(authPath, 0o600);
+    expect(collectConfiguredSecrets(home.home)).toEqual([opaque]);
+    chmodSync(authPath, 0o644);
+    let failure: unknown;
+    try {
+      collectConfiguredSecrets(home.home);
+    } catch (error) {
+      failure = error;
+    }
+    expect(failure).toBeInstanceOf(Error);
+    expect(String((failure as Error).message)).toContain("unavailable");
+    expect(String((failure as Error).message)).not.toContain(opaque);
+  });
+
+  test("R4: candidate capture inventories ignored paths and can require the authorized base head", async () => {
+    const fixture = makeFixture({
+      initialFiles: {
+        ".gitignore": "ignored-input.txt\n",
+        "tracked.txt": "base\n",
+      },
+    });
+    const prepared = await prepareAttempt(fixture);
+    const { home, store, workspaceId, worktreePath, setup } = prepared;
+    writeFileSync(join(worktreePath, "ignored-input.txt"), "ignored\n");
+    writeFileSync(join(worktreePath, "visible.txt"), "visible\n");
+    const workspace = store.getWorkspace(workspaceId)!;
+    const state = await captureCandidateState(home.home, workspace);
+    expect(state.ignoredPaths).toEqual(["ignored-input.txt"]);
+    expect(state.headSha).toBe(setup.contract.baseSha);
+    expect(state.changed).toBe(true);
+    const baseExact = await captureCandidateState(home.home, workspace, {
+      requireBaseHead: true,
+    });
+    expect(baseExact.headSha).toBe(setup.contract.baseSha);
+    expect(baseExact.ignoredPaths).toEqual(["ignored-input.txt"]);
+
+    writeFileSync(join(worktreePath, "tracked.txt"), "worker change\n");
+    await runGitChecked({
+      cwd: worktreePath,
+      args: [
+        "-c", "user.name=Worker", "-c", "user.email=worker@example.invalid",
+        "commit", "-a", "-m", "worker-created commit",
+      ],
+    });
+    const moved = await captureCandidateState(home.home, workspace);
+    expect(moved.headSha).not.toBe(setup.contract.baseSha);
+    await expect(captureCandidateState(home.home, workspace, {
+      requireBaseHead: true,
+    })).rejects.toMatchObject({ reason: "WORKSPACE_MISMATCH" });
   });
 
   test("keeps partial-clone Git operations offline and rejects unrepresentable pathnames", async () => {

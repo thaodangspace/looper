@@ -1,5 +1,14 @@
+import {
+  closeSync, constants, lstatSync, openSync, readSync, realpathSync,
+} from "node:fs";
+import { isAbsolute, join, parse } from "node:path";
+
 export const REDACTED = "[REDACTED]";
 export const DEFAULT_BOUNDED_TEXT_BYTES = 64 * 1024;
+const MAX_AUTH_FILE_BYTES = 256 * 1024;
+const MAX_CONFIGURED_SECRET_CHARS = 8192;
+const PROVIDER_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
+const CONTROL_CHARS = /[\x00-\x1f\x7f]/;
 
 export interface RedactionOptions {
   /** Literal secret values that must never survive redaction. */
@@ -67,6 +76,12 @@ export function redactText(input: string, options?: RedactionOptions): string {
   let text = input;
   for (const secret of secrets) {
     text = text.split(secret).join(REDACTED);
+    // A check may echo a credential in JSON-escaped form; redact that
+    // representation too so serialization cannot smuggle the literal out.
+    const escaped = JSON.stringify(secret).slice(1, -1);
+    if (escaped.length > 0 && escaped !== secret) {
+      text = text.split(escaped).join(REDACTED);
+    }
   }
   return text
     .replace(PRIVATE_KEY_BLOCK, "[REDACTED PRIVATE KEY]")
@@ -92,6 +107,120 @@ function truncateUtf8(text: string, maxBytes: number): string {
     result += character;
   }
   return result;
+}
+
+function credentialUnavailable(): Error {
+  return new Error("Configured worker credentials are unavailable");
+}
+
+function ownedDirectoryOrNull(base: string, segment: string): string | null {
+  const next = join(base, segment);
+  const stats = lstatSync(next, { throwIfNoEntry: false });
+  if (stats === undefined) return null;
+  if (stats.isSymbolicLink() || !stats.isDirectory()) throw credentialUnavailable();
+  let real: string;
+  try {
+    real = realpathSync.native(next);
+  } catch {
+    throw credentialUnavailable();
+  }
+  if (real !== next) throw credentialUnavailable();
+  return real;
+}
+
+/**
+ * Collects the literal configured worker credentials from the isolated
+ * `<home>/worker/.looper/worker/auth.json` file for redaction only. The
+ * values are never returned over the wire or persisted by callers; a
+ * missing file yields no secrets, while a present-but-unsafe or invalid
+ * file fails closed with a generic error that carries no credential.
+ */
+export function collectConfiguredSecrets(homeInput: string): readonly string[] {
+  if (
+    typeof homeInput !== "string" || homeInput.length === 0 || homeInput.length > 4096 ||
+    !isAbsolute(homeInput) || CONTROL_CHARS.test(homeInput)
+  ) {
+    throw credentialUnavailable();
+  }
+  const homeStats = lstatSync(homeInput, { throwIfNoEntry: false });
+  if (homeStats === undefined) return [];
+  if (homeStats.isSymbolicLink() || !homeStats.isDirectory()) throw credentialUnavailable();
+  let home: string;
+  try {
+    home = realpathSync.native(homeInput);
+  } catch {
+    throw credentialUnavailable();
+  }
+  if (home === parse(home).root) throw credentialUnavailable();
+  let current = home;
+  for (const segment of ["worker", ".looper", "worker"]) {
+    const next = ownedDirectoryOrNull(current, segment);
+    if (next === null) return [];
+    current = next;
+  }
+  const authPath = join(current, "auth.json");
+  const stats = lstatSync(authPath, { throwIfNoEntry: false });
+  if (stats === undefined) return [];
+  if (
+    !stats.isFile() || stats.isSymbolicLink() || (stats.mode & 0o077) !== 0 ||
+    stats.size > MAX_AUTH_FILE_BYTES
+  ) {
+    throw credentialUnavailable();
+  }
+  let realAuth: string;
+  try {
+    realAuth = realpathSync.native(authPath);
+  } catch {
+    throw credentialUnavailable();
+  }
+  if (realAuth !== authPath) throw credentialUnavailable();
+  let fd: number;
+  try {
+    fd = openSync(authPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch {
+    throw credentialUnavailable();
+  }
+  let parsed: unknown;
+  try {
+    const buffer = Buffer.alloc(MAX_AUTH_FILE_BYTES + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const count = readSync(fd, buffer, size, buffer.length - size, null);
+      if (count === 0) break;
+      size += count;
+    }
+    if (size > MAX_AUTH_FILE_BYTES) throw credentialUnavailable();
+    parsed = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)),
+    ) as unknown;
+  } catch (error) {
+    if (error instanceof Error && error.message === "Configured worker credentials are unavailable") {
+      throw error;
+    }
+    throw credentialUnavailable();
+  } finally {
+    closeSync(fd);
+  }
+  if (!isRecord(parsed)) throw credentialUnavailable();
+  const values: string[] = [];
+  for (const [provider, credential] of Object.entries(parsed)) {
+    if (!PROVIDER_TOKEN.test(provider)) throw credentialUnavailable();
+    if (!isRecord(credential)) throw credentialUnavailable();
+    for (const key of Object.keys(credential)) {
+      if (key !== "type" && key !== "key") throw credentialUnavailable();
+    }
+    if (
+      credential.type !== "api_key" || typeof credential.key !== "string" ||
+      credential.key.length === 0 || credential.key.length > MAX_CONFIGURED_SECRET_CHARS ||
+      Buffer.byteLength(credential.key, "utf8") > 32768 ||
+      CONTROL_CHARS.test(credential.key) || credential.key.startsWith("!")
+    ) {
+      throw credentialUnavailable();
+    }
+    if (!values.includes(credential.key)) values.push(credential.key);
+  }
+  if (values.length > 64) throw credentialUnavailable();
+  return Object.freeze(values);
 }
 
 /** Redacts text and caps its UTF-8 representation with an explicit marker. */

@@ -2709,12 +2709,16 @@ class RunnerImpl implements LoopRunner {
 
     let candidateDigest: string;
     try {
-      const candidate = await captureCandidateState(this.home, workspace);
+      const candidate = await captureCandidateState(this.home, workspace, {
+        requireBaseHead: true,
+      });
       candidateDigest = candidate.subjectDigest;
     } catch (error) {
       const detail = error instanceof CommitError ? `${error.reason}: ${error.message}` : "Candidate capture failed";
       if (error instanceof CommitError && error.reason === "CANDIDATE_UNCAPTURED") {
         await this.blockWorkspace(workspace.workspaceId, "Candidate contains uncaptured content");
+      } else if (error instanceof CommitError && error.reason === "WORKSPACE_MISMATCH") {
+        await this.blockWorkspace(workspace.workspaceId, "Candidate is not on the authorized base");
       }
       await this.blockLoop(loopId, `Candidate capture failed: ${detail}`);
       return "done";

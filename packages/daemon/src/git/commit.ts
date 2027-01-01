@@ -8,7 +8,7 @@ import {
   GitCommandError, createSafeGitEnv, runGit, runGitChecked,
 } from "./command.js";
 import {
-  SnapshotError, captureWorkspaceSnapshot,
+  SnapshotError, captureWorkspaceSnapshot, listIgnoredPaths,
   type WorkspaceSnapshot,
 } from "./snapshot.js";
 import {
@@ -75,6 +75,8 @@ export interface CandidateState {
   readonly snapshotDigest: string;
   readonly changed: boolean;
   readonly snapshot: WorkspaceSnapshot;
+  /** Ignored paths present in the worktree; never part of the deliverable tree. */
+  readonly ignoredPaths: readonly string[];
 }
 
 export interface CommitVerifiedTreeInput {
@@ -177,7 +179,7 @@ function hashBytes(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
-function runGitWithIndex(input: {
+export function runGitWithIndex(input: {
   readonly cwd: string;
   readonly indexFile: string;
   readonly args: readonly string[];
@@ -328,6 +330,16 @@ function commitError(error: unknown, fallback: string): CommitError {
   return new CommitError("WORKSPACE_INVALID", fallback, { cause: error });
 }
 
+export interface CaptureCandidateStateOptions {
+  /**
+   * Require HEAD to be exactly the authorized base commit on the owned
+   * branch. Verification and the runner's pre-handoff capture use this so a
+   * worker-created commit can never be certified or relabeled unchanged;
+   * post-commit rechecks leave it unset because the daemon commit is HEAD.
+   */
+  readonly requireBaseHead?: boolean;
+}
+
 /**
  * Captures the exact candidate state for a workspace: repository identity,
  * branch, head, material worktree snapshot and effective Git tree id.
@@ -335,9 +347,25 @@ function commitError(error: unknown, fallback: string): CommitError {
 export async function captureCandidateState(
   homeInput: string,
   workspaceInput: WorkspaceRecord,
+  options?: CaptureCandidateStateOptions,
 ): Promise<CandidateState> {
   if (!isRecord(workspaceInput)) {
     throw new CommitError("INVALID_INPUT", "Invalid workspace");
+  }
+  let requireBaseHead = false;
+  if (options !== undefined) {
+    if (!isRecord(options)) {
+      throw new CommitError("INVALID_INPUT", "Invalid candidate capture options");
+    }
+    for (const key of Object.keys(options)) {
+      if (key !== "requireBaseHead") {
+        throw new CommitError("INVALID_INPUT", "Invalid candidate capture options");
+      }
+    }
+    if (options.requireBaseHead !== undefined && typeof options.requireBaseHead !== "boolean") {
+      throw new CommitError("INVALID_INPUT", "Invalid candidate capture options");
+    }
+    requireBaseHead = options.requireBaseHead ?? false;
   }
   const workspace = workspaceInput;
   let home: string;
@@ -388,6 +416,12 @@ export async function captureCandidateState(
     if (branchRef !== workspace.branchRef) {
       throw new CommitError("WORKSPACE_MISMATCH", "Worktree branch does not match its owned reference");
     }
+    if (requireBaseHead && headSha !== workspace.baseSha) {
+      throw new CommitError(
+        "WORKSPACE_MISMATCH",
+        "Worktree HEAD is not the authorized base commit",
+      );
+    }
     const ancestor = await runGit({
       cwd: workspace.worktreePath,
       args: ["merge-base", "--is-ancestor", workspace.baseSha, headSha],
@@ -437,6 +471,12 @@ export async function captureCandidateState(
     } catch (error) {
       throw commitError(error, "Unsafe verification directory");
     }
+    let ignoredPaths: readonly string[];
+    try {
+      ignoredPaths = await listIgnoredPaths(workspace.worktreePath);
+    } catch (error) {
+      throw commitError(error, "Failed to list ignored worktree paths");
+    }
     const subjectDigest = await computeWorktreeTreeDigest({
       worktreePath: workspace.worktreePath,
       tempRoot,
@@ -461,6 +501,7 @@ export async function captureCandidateState(
       snapshotDigest: candidateSnapshotDigest(snapshot),
       changed: subjectDigest !== baseTreeSha,
       snapshot,
+      ignoredPaths,
     });
   } catch (error) {
     throw commitError(error, "Failed to capture the candidate state");
@@ -869,6 +910,9 @@ export async function commitVerifiedTree(
   ) {
     return blocked(identity, "blocked", "EVIDENCE_MISMATCH", { replayed: false });
   }
+  if (evidence.headSha !== workspace.baseSha) {
+    return blocked(identity, "blocked", "BASE_HEAD_MISMATCH", { replayed: false });
+  }
   const loop = store.getLoop(workspace.loopId);
   if (loop === undefined) {
     return blocked(identity, "blocked", "LOOP_MISSING", { replayed: false });
@@ -954,6 +998,19 @@ async function reconcilePending(
     evidenceId: row.evidenceId,
     subjectDigest: row.subjectDigest,
   });
+
+  // The journaled parent must be the authorized base. A row journaled on any
+  // other head (for example a worker-created commit) is never reconciled
+  // into a daemon commit or relabeled unchanged.
+  if (row.parentSha !== workspace.baseSha) {
+    return await finishBlocked(store, identity, "uncertain", "REF_DIVERGED", {
+      detail: "Journal parent is not the authorized base commit",
+      replayed: false,
+      branchRef: row.branchRef,
+      parentSha: row.parentSha,
+      ...(candidate.headSha === row.parentSha ? {} : { commitSha: candidate.headSha }),
+    });
+  }
 
   if (candidate.headSha !== row.parentSha) {
     let matches = false;
@@ -1359,6 +1416,9 @@ export async function recheckVerifiedCommit(
     return recheckFailure("WORKSPACE_MISMATCH", "Worktree branch does not match", ids);
   }
   if (record.status === "committed") {
+    if (record.parentSha !== record.baseSha) {
+      return recheckFailure("COMMIT_VERIFY_FAILED", "Commit parent is not the authorized base", ids);
+    }
     if (state.headSha !== record.commitSha) {
       return recheckFailure("HEAD_MISMATCH", "Worktree HEAD does not match the commit", ids);
     }
@@ -1398,6 +1458,9 @@ export async function recheckVerifiedCommit(
       commitSha: record.commitSha!,
       record,
     });
+  }
+  if (record.parentSha !== record.baseSha) {
+    return recheckFailure("HEAD_MISMATCH", "Unchanged parent is not the authorized base", ids);
   }
   if (state.headSha !== record.parentSha) {
     return recheckFailure("HEAD_MISMATCH", "Unchanged HEAD moved", ids);

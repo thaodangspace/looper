@@ -463,6 +463,32 @@ async function readIndex(
 }
 
 /**
+ * Lists worker-visible ignored paths (files matched by ignore rules and not
+ * tracked) without following symlinks. Check binding uses this inventory to
+ * prove a candidate is verified on its deliverable tree alone: ignored
+ * inputs are never materialized into a check copy and any change to the
+ * ignored set between guards changes the candidate identity.
+ */
+export async function listIgnoredPaths(worktreePathInput: string): Promise<readonly string[]> {
+  const worktreePath = validateWorktreePath(worktreePathInput);
+  const result = await snapshotGit({
+    cwd: worktreePath,
+    args: ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+    redactOutput: false,
+  });
+  if (result.exitCode !== 0) {
+    throw new SnapshotError("GIT_FAILED", "Failed to list ignored workspace paths");
+  }
+  const tokens = result.stdout.split("\0");
+  if (tokens.length > 0 && tokens[tokens.length - 1] === "") tokens.pop();
+  if (tokens.length > MAX_SNAPSHOT_STATUS_PATHS) {
+    throw new SnapshotError("TOO_MANY_PATHS", "Too many ignored workspace paths");
+  }
+  const paths = tokens.map((token) => validateRelativePath(token));
+  return sortedUnique(paths);
+}
+
+/**
  * Captures a bounded manifest of the worktree HEAD, index, changed files and
  * recoverable untracked content. Symlinks and unsupported files are never
  * followed; uncaptured entries are flagged and left in place.

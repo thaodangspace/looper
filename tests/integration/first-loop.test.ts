@@ -220,6 +220,7 @@ interface FixtureOptions {
   readonly files?: Readonly<Record<string, string>>;
   readonly dirty?: (fixture: GitRepoFixture) => void;
   readonly contract?: string;
+  readonly authKey?: string;
 }
 
 interface LoopFixture {
@@ -504,7 +505,9 @@ async function makeFixture(options: FixtureOptions = {}): Promise<LoopFixture> {
   });
   if (options.dirty) options.dirty(repo);
   const home = makeHarness().createHome();
-  makeWorkerResources(home, server.port);
+  makeWorkerResources(home, server.port, options.authKey === undefined
+    ? {}
+    : { auth: { fixture: { type: "api_key", key: options.authKey } } });
   const contractPath = join(repo.root, "contract.yaml");
   writeFileSync(contractPath, options.contract ?? makeContract({
     projectRoot: repo.projectRoot,
@@ -843,6 +846,66 @@ describe("first loop end to end", () => {
     expect(manifests.length).toBeGreaterThan(0);
     expect(manifests.map((file) => readFileSync(file, "utf8")).join("\n")).toContain("[REDACTED]");
   }, 45_000);
+
+  test("A1.1/R4: opaque provider secret printed by checks is redacted from evidence and durable storage", async () => {
+    const opaque = "opaqueLoopCanary918273645";
+    // The check reassembles the canary from fragments at runtime, so the
+    // confirmed contract itself carries no credential; the daemon must
+    // still redact the literal configured key from captured output.
+    const checkScript = [
+      "const s = ['opaqueLoopCanary', '918273645'].join('');",
+      "process.stdout.write(s + '\\n');",
+      "process.stderr.write(s + '\\n');",
+      "process.exit(require('node:fs').readFileSync('value.txt', 'utf8').trim() === 'fixed' ? 0 : 1);",
+    ].join(" ");
+    const fixture = await makeFixture({
+      handler: defaultHandler(["A1"]),
+      authKey: opaque,
+      contract: makeContract({
+        projectRoot: "unused",
+        valueCheckScript: checkScript,
+      }),
+    });
+    const daemonChild = spawnBuiltDaemon(fixture.home);
+    await waitForDaemon(fixture.home);
+    const client = await connectClient(fixture.home);
+    const started = await startLoopForTestClient(client, fixture);
+    const inspected = await waitForLoop(
+      client,
+      started.loopId,
+      (value) => value.observed === "completed" || value.observed === "blocked" ||
+        value.observed === "stopped",
+    );
+    expect(inspected.observed, JSON.stringify(inspected)).toBe("completed");
+    expect(inspected.commit).toMatchObject({ status: "committed", changed: true });
+    const logs = await client.readLoopLogs({ loopId: started.loopId, limit: 200 });
+    expect(JSON.stringify(logs)).not.toContain(opaque);
+    await client.close().catch(() => undefined);
+    await stopChild(daemonChild);
+    const store = openStore(fixture.home.home, { clock: () => new Date() });
+    try {
+      const evidence = store.listEvidence({ loopId: started.loopId });
+      expect(evidence.length).toBeGreaterThan(0);
+      expect(evidence.some((record) => record.decision === "passed")).toBe(true);
+      expect(evidence.some((record) =>
+        record.checks.some((item) => item.status === "failed"))).toBe(true);
+      for (const record of evidence) {
+        expect(JSON.stringify(record)).not.toContain(opaque);
+        for (const item of record.checks) {
+          expect(item.stdout ?? "").not.toContain(opaque);
+          expect(item.stderr ?? "").not.toContain(opaque);
+          expect(item.stdout ?? "").toContain("[REDACTED]");
+          expect(item.stderr ?? "").toContain("[REDACTED]");
+        }
+      }
+    } finally {
+      store.close();
+    }
+    for (const file of [fixture.home.dbPath, `${fixture.home.dbPath}-wal`]) {
+      if (!existsSync(file)) continue;
+      expect(readFileSync(file).includes(Buffer.from(opaque, "utf8"))).toBe(false);
+    }
+  }, 60_000);
 
   test("A1.1: preview binds base, exclusions and policy and rejects stale or invalid starts", async () => {
     const fixture = await makeFixture({ handler: () => ({ kind: "stall" }) });
