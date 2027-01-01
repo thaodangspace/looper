@@ -1,4 +1,4 @@
-import { object, review, text } from '../evidence/index.ts';
+import { adaptiveReview, object, review, text } from '../evidence/index.ts';
 
 function scalar(input: unknown, max = 500) {
   const value = text(input, max);
@@ -12,17 +12,140 @@ function oid(input: unknown) {
   return value;
 }
 
+const ID = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+function id(input: unknown, max = 64) {
+  const value = scalar(input, max);
+  if (!ID.test(value)) throw new Error('Invalid identifier');
+  return value;
+}
+
+function literalPath(input: unknown) {
+  const name = scalar(input);
+  if (/[\\*?\[\]{}]/.test(name) || name.split('/').some(p => ['', '.', '..', '.git'].includes(p.toLowerCase()))) {
+    throw new Error('Use literal repository-relative file paths');
+  }
+  return name;
+}
+
 export function fileList(value: unknown) {
   if (!Array.isArray(value) || !value.length || value.length > 256) throw new Error('Expected 1–256 explicit file paths');
-  const files = value.map(item => {
-    const name = scalar(item);
-    if (/[\\*?\[\]{}]/.test(name) || name.split('/').some(p => ['', '.', '..', '.git'].includes(p.toLowerCase()))) {
-      throw new Error('Use literal repository-relative file paths');
-    }
-    return name;
-  });
+  const files = value.map(literalPath);
   if (new Set(files).size !== files.length) throw new Error('Duplicate path');
   return files.sort();
+}
+
+function pathList(value: unknown, allowEmpty = true) {
+  if (!Array.isArray(value) || (!allowEmpty && !value.length) || value.length > 256) throw new Error('Expected literal file paths');
+  const files = value.map(literalPath);
+  if (new Set(files).size !== files.length) throw new Error('Duplicate path');
+  return files.sort();
+}
+
+function enumValue(value: unknown, allowed: readonly string[], label: string): string {
+  if (typeof value !== 'string' || !allowed.includes(value)) throw new Error(`Invalid ${label}`);
+  return value;
+}
+
+function idList(value: unknown, max: number, nonempty = true) {
+  if (!Array.isArray(value) || (nonempty && !value.length) || value.length > max) throw new Error('Expected identifiers');
+  const ids = value.map(item => id(item));
+  if (new Set(ids).size !== ids.length) throw new Error('Duplicate identifier');
+  return ids;
+}
+
+// --- looper-phase manifest (protocol v1) ---
+
+export function manifest(value: unknown) {
+  const m = object(value, ['version', 'files', 'objectives', 'checks', 'limits']);
+  if (m.version !== 1) throw new Error('Unsupported looper-phase manifest version');
+  const files = fileList(m.files);
+  if (!Array.isArray(m.checks) || !m.checks.length || m.checks.length > 32) throw new Error('Manifest requires 1–32 checks');
+  const checks = m.checks.map(item => {
+    const c = object(item, ['id', 'kind', 'expect']);
+    return { id: id(c.id), kind: enumValue(c.kind, ['test', 'negative', 'suite', 'integrated-review'], 'check kind'), expect: scalar(c.expect, 500) };
+  });
+  if (new Set(checks.map(c => c.id)).size !== checks.length) throw new Error('Duplicate check id in manifest');
+  const checkIds = new Set(checks.map(c => c.id));
+  if (!Array.isArray(m.objectives) || !m.objectives.length || m.objectives.length > 16) throw new Error('Manifest requires 1–16 objectives');
+  const objectives = m.objectives.map(item => {
+    const o = object(item, ['id', 'requirement', 'accept', 'checks']);
+    const refs = idList(o.checks, 32);
+    for (const ref of refs) if (!checkIds.has(ref)) throw new Error(`Objective references unknown check ${ref}`);
+    return { id: id(o.id), requirement: scalar(o.requirement, 240), accept: scalar(o.accept, 500), checks: refs };
+  });
+  if (new Set(objectives.map(c => c.id)).size !== objectives.length) throw new Error('Duplicate objective id in manifest');
+  const accounted = new Set(objectives.flatMap(o => o.checks));
+  if (checks.some(c => !accounted.has(c.id))) throw new Error('Every manifest check must back an objective');
+  const limits = object(m.limits, ['tasks', 'starts', 'adaptations']);
+  const num = (v: unknown, hi: number, label: string) => {
+    if (typeof v !== 'number' || !Number.isInteger(v) || v < 0 || v > hi) throw new Error(`Invalid ${label} limit`);
+    return v;
+  };
+  const lim = {
+    tasks: num(limits.tasks, 24, 'tasks'),
+    starts: num(limits.starts, 36, 'starts'),
+    adaptations: num(limits.adaptations, 8, 'adaptations'),
+  };
+  if (!lim.tasks || !lim.starts || lim.starts > lim.tasks * 2) throw new Error('Manifest limits are unsatisfiable');
+  return { version: 1 as const, files, objectives, checks, limits: lim };
+}
+
+export type Manifest = ReturnType<typeof manifest>;
+
+export function manifestJson(raw: string): Manifest {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { throw new Error('Malformed looper-phase manifest JSON'); }
+  return manifest(parsed);
+}
+
+function taskDef(value: unknown) {
+  const t = object(value, ['id', 'objectives', 'kind', 'outcome', 'paths', 'depends', 'finding']);
+  return {
+    id: id(t.id),
+    objectives: idList(t.objectives, 16),
+    kind: enumValue(t.kind, ['inspect', 'edit', 'test'], 'task kind'),
+    outcome: scalar(t.outcome, 500),
+    paths: pathList(t.paths),
+    depends: idList(t.depends, 24, false),
+    finding: t.finding === null ? null : id(t.finding),
+  };
+}
+
+function findingDef(value: unknown) {
+  const f = object(value, ['id', 'task', 'objectives', 'category', 'observation', 'evidence', 'paths', 'blocking']);
+  if (typeof f.blocking !== 'boolean') throw new Error('Finding blocking must be boolean');
+  return {
+    id: id(f.id),
+    task: f.task === null ? null : id(f.task),
+    objectives: idList(f.objectives, 16),
+    category: enumValue(f.category, ['defect', 'gap', 'constraint', 'uncertain-effect'], 'finding category'),
+    observation: scalar(f.observation, 500),
+    evidence: scalar(f.evidence, 240),
+    paths: pathList(f.paths),
+    blocking: f.blocking,
+  };
+}
+
+function decisionDef(value: unknown) {
+  const d = object(value, ['id', 'findings', 'disposition', 'justification', 'tasks', 'evidence']);
+  const findings = idList(d.findings, 32, false);
+  const tasks = idList(d.tasks, 24, false);
+  if (!findings.length && !tasks.length) throw new Error('Decision must reference a finding or task');
+  return {
+    id: id(d.id), findings, disposition: enumValue(d.disposition, ['adapt', 'repair', 'pause', 'propose-revision', 'resolve'], 'disposition'),
+    justification: scalar(d.justification, 500), tasks, evidence: scalar(d.evidence, 240),
+  };
+}
+
+function phaseNum(value: unknown) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 100) throw new Error('Invalid phase');
+  return value;
+}
+
+function opFields(raw: Record<string, unknown>, keys: string[]) {
+  const e = object(raw, ['type', 'v', ...keys]);
+  if (e.v !== 1) throw new Error('Unsupported adaptive event version');
+  return { phase: phaseNum(e.phase), claim: scalar(e.claim, 128), op: scalar(e.op, 128) };
 }
 
 // Validate ledger events on both ingress and replay. No result can supply a command.
@@ -32,25 +155,100 @@ export function event(raw: unknown) {
   const type = raw.type;
   switch (type) {
     case 'init': {
+      if ('mode' in raw) {
+        const e = fields('root', 'branch', 'head', 'plan', 'spec', 'digest', 'count', 'mode', 'protocol', 'contract', 'manifests');
+        if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
+        if (e.mode !== 'adaptive' || e.protocol !== 1) throw new Error('Unsupported run mode or protocol version');
+        if (!Array.isArray(e.manifests) || e.manifests.length !== e.count) throw new Error('Adaptive run requires one manifest per phase');
+        const manifests = e.manifests.map(manifest);
+        return { type, root: scalar(e.root, 4096), branch: scalar(e.branch), head: oid(e.head),
+          plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), digest: oid(e.digest), count: e.count,
+          mode: 'adaptive' as const, protocol: 1 as const,
+          contract: (() => { const c = scalar(e.contract); if (!/^[0-9a-f]{64}$/.test(c)) throw new Error('Invalid contract identity'); return c; })(),
+          manifests } as const;
+      }
       const e = fields('root', 'branch', 'head', 'plan', 'spec', 'digest', 'count');
       if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
       return { type, root: scalar(e.root, 4096), branch: scalar(e.branch), head: oid(e.head),
         plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), digest: oid(e.digest), count: e.count } as const;
     }
-    case 'claim': return { type, scope: fileList(fields('scope').scope) } as const;
+    case 'claim': {
+      if ('v' in raw) {
+        const e = fields('v', 'scope', 'claim', 'baseTree');
+        if (e.v !== 1) throw new Error('Unsupported adaptive event version');
+        return { type, v: 1 as const, scope: fileList(e.scope), claim: scalar(e.claim, 128), baseTree: oid(e.baseTree) } as const;
+      }
+      return { type, scope: fileList(fields('scope').scope) } as const;
+    }
+    case 'tasks-added': {
+      const bind = opFields(raw, ['phase', 'claim', 'op', 'finding', 'tasks']);
+      const e = raw as Record<string, unknown>;
+      if (!Array.isArray(e.tasks) || !e.tasks.length || e.tasks.length > 24) throw new Error('Expected 1–24 tasks in batch');
+      const tasks = e.tasks.map(taskDef);
+      if (new Set(tasks.map(t => t.id)).size !== tasks.length) throw new Error('Duplicate task id in batch');
+      return { type, v: 1 as const, ...bind, finding: e.finding === null ? null : id(e.finding), tasks } as const;
+    }
+    case 'task-started': {
+      const bind = opFields(raw, ['phase', 'claim', 'op', 'task', 'tree']);
+      const e = raw as Record<string, unknown>;
+      return { type, v: 1 as const, ...bind, task: id(e.task), tree: oid(e.tree) } as const;
+    }
+    case 'task-checkpoint': {
+      const bind = opFields(raw, ['phase', 'claim', 'op', 'task', 'outcome', 'result', 'tree', 'changed']);
+      const e = raw as Record<string, unknown>;
+      return { type, v: 1 as const, ...bind, task: id(e.task), outcome: enumValue(e.outcome, ['succeeded', 'failed', 'blocked'], 'checkpoint outcome'),
+        result: scalar(e.result, 500), tree: oid(e.tree), changed: pathList(e.changed) } as const;
+    }
+    case 'finding-reported': {
+      const bind = opFields(raw, ['phase', 'claim', 'op', 'finding']);
+      return { type, v: 1 as const, ...bind, finding: findingDef((raw as Record<string, unknown>).finding) } as const;
+    }
+    case 'tasks-replaced': {
+      const bind = opFields(raw, ['phase', 'claim', 'op', 'finding', 'supersede', 'tasks']);
+      const e = raw as Record<string, unknown>;
+      if (!Array.isArray(e.tasks) || !e.tasks.length || e.tasks.length > 24) throw new Error('Replacement batch must be nonempty');
+      const tasks = e.tasks.map(taskDef);
+      if (new Set(tasks.map(t => t.id)).size !== tasks.length) throw new Error('Duplicate task id in batch');
+      return { type, v: 1 as const, ...bind, finding: id(e.finding), supersede: idList(e.supersede, 24), tasks } as const;
+    }
+    case 'decision': {
+      const bind = opFields(raw, ['phase', 'claim', 'op', 'decision', 'tree']);
+      const e = raw as Record<string, unknown>;
+      return { type, v: 1 as const, ...bind, decision: decisionDef(e.decision), tree: oid(e.tree) } as const;
+    }
     case 'submit': {
       const e = fields('worker', 'handoff', 'files', 'tree');
       return { type, worker: scalar(e.worker, 128), handoff: text(e.handoff), files: fileList(e.files), tree: oid(e.tree) } as const;
     }
     case 'review': {
       const e = fields('verifier', 'report');
-      return { type, verifier: scalar(e.verifier, 128), report: review(e.report) } as const;
+      const isAdaptive = !!e.report && typeof e.report === 'object' && !Array.isArray(e.report) && 'v' in (e.report as object);
+      return { type, verifier: scalar(e.verifier, 128), report: isAdaptive ? adaptiveReview(e.report) : review(e.report) } as const;
     }
     case 'seal': fields(); return { type } as const;
     case 'record': return { type, head: oid(fields('head').head) } as const;
-    case 'retry': case 'abandon': return { type, reason: text(fields('reason').reason) } as const;
+    case 'retry': {
+      if ('v' in raw) {
+        const bind = opFields(raw, ['phase', 'claim', 'op', 'reason', 'carry', 'invalidate', 'tree', 'writer']);
+        const e = raw as Record<string, unknown>;
+        return { type, v: 1 as const, ...bind, reason: text(e.reason), carry: enumValue(e.carry, ['valid', 'none'], 'carry mode'),
+          writer: scalar(e.writer, 128), invalidate: idList(e.invalidate, 24, false), tree: oid(e.tree) } as const;
+      }
+      return { type, reason: text(fields('reason').reason) } as const;
+    }
+    case 'abandon': return { type, reason: text(fields('reason').reason) } as const;
     default: throw new Error('Unknown event');
   }
 }
 
 export type Event = ReturnType<typeof event>;
+
+// Canonical fingerprint of an operation-bearing event, excluding workflow-observed
+// tree fields that may be recomputed differently on a lost-ack retry.
+export function fingerprint(data: Event): string {
+  const copy: Record<string, unknown> = { ...(data as unknown as Record<string, unknown>) };
+  delete copy.tree;
+  delete copy.changed;
+  delete copy.baseTree;
+  return JSON.stringify(copy);
+}

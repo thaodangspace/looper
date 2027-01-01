@@ -26,3 +26,9 @@ The [workflow reference](../../references/workflow.md) and [invariants](../quali
 Keep judgment in the harness. Spec and plan approvals are distinct from authority to implement or commit. Interactive review pauses before staging; explicit continuous execution removes only that prompt. Both use the same controller and verification rules. Do not add a second orchestration loop, mutable lock markers or draft events to the execution ledger.
 
 The trade-off is that policy and human approval are not independently enforced by the scripts. After context loss the parent must reconfirm uncertain decisions. Revised or legacy plans require a manual, approved remaining-work handoff rather than automatic migration.
+
+## D59 — Opt-in adaptive tasks inside a verified phase
+
+**Accepted direction.** Keep the phase as the unit of authorization, verification and commit (D57/D58), and add a task as the unit of adaptation inside it, only when the approved plan carries one strict versioned `looper-phase` manifest per phase and the run is explicitly started with `init --adaptive`. There is no silent fallback to legacy execution, and legacy plans/events remain valid unchanged.
+
+The single writer reports bounded, claim-fenced task operations (add/start/checkpoint/replace/findings) with operation-ID idempotence under lost acknowledgements; the parent alone owns decisions, retry/hold resolution, submission, review, seal and Git. Checkpoints bind temporary-index snapshots (additions/deletions, real index untouched) to per-task path deltas. Verification requires exact objective/check coverage on the same candidate from a verifier distinct from every writer of the phase. Per-phase counters are derived from accepted events and persist across attempts; exhausted budgets stop work rather than discarding evidence. See [adaptive execution](../architecture/adaptive-execution.md) and [D57](#d57--run-looper-as-one-skill-plus-scripts).

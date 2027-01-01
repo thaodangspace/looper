@@ -1,6 +1,6 @@
 # Adaptive execution inside a verified phase
 
-**Design for review, not an operating procedure.** The current [controller contract](../../references/workflow.md) has no task commands, task checkpoints or objective manifest. The names below describe a proposed protocol. No changes to running plans are implied.
+**Implemented as opt-in protocol v1.** `L init --adaptive` requires one strict `looper-phase` manifest per phase and enables the task commands, checkpoint snapshots, decisions and objective-coverage review described below; see the operating contract in [workflow.md](../../references/workflow.md#adaptive-mode-protocol-v1). Legacy plans and runs keep the original event shapes, and a manifest-bearing plan without `--adaptive` (or an adaptive run with a missing/malformed/unsupported manifest) fails closed. Live native checkpoint reporting in each harness remains a separate validation item; the offline CLI fixtures in `tests/adaptive.test.ts` demonstrate lost-acknowledgement recovery at the controller boundary.
 
 ## Decision to make
 

@@ -82,6 +82,38 @@ export function candidate(scope: string[], allowStaged = false) {
   }
 }
 
+export function stagedFiles(): string[] {
+  return paths('diff', '--cached', '--no-renames', '--name-only', '-z', 'HEAD', '--');
+}
+
+export function headTree(): string {
+  return line('rev-parse', 'HEAD^{tree}');
+}
+
+// Full visible worktree tree through a temporary index; the real index is untouched.
+// `add -A` captures modifications, additions, and deletions while respecting ignore rules.
+export function snapshotTree(): string {
+  const temp = mkdtempSync(join(tmpdir(), 'looper-index-'));
+  try {
+    const index = join(temp, 'index');
+    git(['read-tree', 'HEAD'], index);
+    git(['add', '-A', '--', '.'], index);
+    return git(['write-tree'], index).toString().trim();
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+
+export function treeChanges(from: string, to: string): string[] {
+  if (from === to) return [];
+  return paths('diff', '--no-ext-diff', '--ignore-submodules=none', '--no-renames', '--name-only', '-z', from, to, '--');
+}
+
+export function treeExists(tree: string): boolean {
+  const result = spawnSync('git', ['--no-replace-objects', 'cat-file', '-e', `${tree}^{tree}`], { stdio: 'ignore', timeout: 10000 });
+  return result.status === 0;
+}
+
 export function requireStaged(tree: string) {
   if (line('write-tree') !== tree) throw new Error('Stage exactly the reviewed candidate before sealing');
 }

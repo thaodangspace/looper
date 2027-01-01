@@ -11,6 +11,8 @@ Spec: <companion spec filename>
 
 <Repository conventions, scope exclusions, security boundaries and shared gates.>
 
+Adaptive option: only if adaptive execution is approved, add exactly one fenced `looper-phase` JSON block (version 1) to each phase below — files, objectives with check refs, checks, limits — and start with `init --adaptive`. See references/workflow.md#adaptive-mode-protocol-v1. Without that approval, add no such block.
+
 ## Phase 1 — <First buildable outcome>
 
 Objective: <requirement IDs and observable behavior>

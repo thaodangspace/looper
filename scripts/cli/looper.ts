@@ -1,15 +1,24 @@
 import { execute } from '../workflow/index.ts';
 
 const usage = `Run from the target Git worktree root:
-  init PLAN [SPEC]                 start a clean, ordered plan
+  init [--adaptive] PLAN [SPEC]   start a clean, ordered plan (adaptive: one looper-phase manifest per phase)
   next | status                   inspect the next action or ledger
-  claim TICKET FILE...            reserve one writer and literal paths
+  claim TICKET [FILE...]          reserve one writer and literal paths (adaptive: manifest files, exact)
   submit TICKET WORKER_ID         stdin: handoff text
-  review TICKET VERIFIER_ID       stdin: review JSON
+  review TICKET VERIFIER_ID       stdin: review JSON (adaptive v1: objective/check coverage)
   seal TICKET                     claim the staged, approved commit once
   record TICKET                   reconcile the parent's local commit
-  retry TICKET                    stdin: reason; only after the child stops
-  abandon TICKET                  stdin: user-approved reason; preserves files`;
+  retry TICKET                    stdin: reason (legacy) or JSON {op,claim,writer,reason,carry,invalidate} (adaptive; in ready, carry "none" with the previous claim after inspecting drift)
+  abandon TICKET                  stdin: user-approved reason; preserves files
+Adaptive writer tasks (bounded stdin, active claim only):
+  task-add TICKET CLAIM OP        stdin: JSON {finding, tasks[]}
+  task-start TICKET CLAIM OP      stdin: JSON {task}
+  task-checkpoint TICKET CLAIM OP stdin: JSON {task, outcome, result}
+  task-replace TICKET CLAIM OP    stdin: JSON {finding, supersede[], tasks[]}
+  finding TICKET CLAIM OP         stdin: JSON finding object
+  tasks CLAIM                     current task view and ticket for the active claim
+Parent decisions:
+  decision TICKET OP              stdin: JSON {id, findings, disposition, justification, tasks, evidence}`;
 
 async function input() {
   if (process.stdin.isTTY) throw new Error('Supply a bounded report on stdin');
@@ -28,7 +37,8 @@ const args = process.argv.slice(2);
 try {
   if (!args.length || args[0] === '--help') console.log(usage);
   else {
-    const stdin = ['submit', 'review', 'retry', 'abandon'].includes(args[0]) ? await input() : '';
+    const needsStdin = ['submit', 'review', 'retry', 'abandon', 'task-add', 'task-start', 'task-checkpoint', 'task-replace', 'finding', 'decision'].includes(args[0]);
+    const stdin = needsStdin ? await input() : '';
     console.log(JSON.stringify(execute(args, stdin)));
   }
 } catch (error) {

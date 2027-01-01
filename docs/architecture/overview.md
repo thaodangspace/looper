@@ -27,9 +27,9 @@ The parent loads only the current [stage reference](../../SKILL.md#choose-the-en
 
 On a new invocation, replay the latest run and inspect Git. `await-worker` and `await-commit` are reservations, not invitations to repeat the action. A matching commit after interruption yields `record`. Unknown effects, workspace drift or conflicting evidence require inspection, not rollback. The [operator reference](../../references/workflow.md) specifies recovery steps.
 
-## Proposed extension (not implemented)
+## Adaptive extension (opt-in, protocol v1)
 
-[Adaptive execution inside a verified phase](adaptive-execution.md) separates the approved phase contract from changeable task tactics. It proposes task checkpoints and objective-level evidence without a new runtime. The current unit of recovery remains the phase attempt.
+[Adaptive execution inside a verified phase](adaptive-execution.md) separates the approved phase contract from changeable task tactics. With `init --adaptive`, each phase carries one strict `looper-phase` manifest and the single writer checkpoints tasks through claim-fenced, idempotent operations; the phase attempt remains the unit of authorization, verification and commit. Without the flag, legacy plans and events are unchanged and manifest-bearing plans are rejected rather than silently downgraded.
 
 ## Script boundaries
 
