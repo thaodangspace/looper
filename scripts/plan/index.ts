@@ -2,9 +2,19 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { text } from '../evidence/index.ts';
-import { manifestJson, type Manifest } from '../protocol/index.ts';
+import { comparePhaseIds, manifestJson, parsePhaseId, type Manifest } from '../protocol/index.ts';
 
-export type Phase = { number: number; title: string; start: number; end: number; verification: number; manifest?: Manifest };
+// `id` is the stable heading ID (`0`, `2R`, `11b`); document order is the
+// execution order. `position` (and its legacy alias `number`) is the 1-based
+// internal index only.
+export type Phase = { id: string; position: number; number: number; title: string; start: number; end: number; verification: number; manifest?: Manifest };
+
+// Identity of each phase section's exact lines, used to pin completed phases
+// against plan amendments (`amend`).
+export function sectionDigests(source: string, list: Phase[]): string[] {
+  const lines = source.replace(/^\uFEFF/, '').split(/\r?\n/);
+  return list.map(p => createHash('sha256').update(lines.slice(p.start - 1, p.end).join('\n')).digest('hex'));
+}
 
 type FieldName = 'locked at' | 'verification' | 'status';
 
@@ -80,7 +90,7 @@ export function phases(source: string): Phase[] {
       continue;
     }
     const field = fieldLine(line);
-    const where = current ? ` in Phase ${current.number} \u2014 ${current.title}` : ' before Phase 1';
+    const where = current ? ` in Phase ${current.id} \u2014 ${current.title}` : ' before the first phase';
     if (field?.name === 'locked at' && !lockedPlaceholder(field.value)) {
       throw new Error(`Locked or inactive plan at line ${i + 1}${where}: filled Locked at marker; use an explicitly approved remaining-phase plan`);
     }
@@ -95,15 +105,26 @@ export function phases(source: string): Phase[] {
       if (current) current.end = i;
       current = undefined;
       if (!/^ {0,3}##\s+Phase\b/i.test(line) || /^ {0,3}##\s+Phase order\s*$/i.test(line)) continue;
-      const match = /^ {0,3}##\s+Phase\s+(\d+)\s*[-—–:.]\s*(.+)$/i.exec(line);
-      if (!match || Number(match[1]) !== result.length + 1 || result.length >= 100) {
-        throw new Error(`Expected a titled Phase ${result.length + 1} in order (maximum 100 phases)`);
+      const match = /^ {0,3}##\s+Phase\s+(\S+)\s*[-—–:.]\s*(.*)$/i.exec(line);
+      const parsed = match ? parsePhaseId(match[1]) : undefined;
+      if (!match || !parsed || result.length >= 100) {
+        throw new Error(`Expected a titled Phase with a valid id (digits plus at most one short letter suffix, e.g. 0, 2 or 2R) at line ${i + 1} (maximum 100 phases)`);
       }
-      current = { number: result.length + 1, title: text(match[2], 180), start: i + 1, end: lines.length, verification: 0 };
+      if (!match[2].trim()) throw new Error(`Expected a titled Phase at line ${i + 1}`);
+      const title = text(match[2], 180);
+      if (result.some(p => comparePhaseIds(p.id, parsed.id) === 0)) {
+        throw new Error(`Duplicate phase id ${parsed.id} at line ${i + 1}: phase ids must be unique without regard to case`);
+      }
+      const previous = result.at(-1);
+      if (previous && comparePhaseIds(previous.id, parsed.id) > 0) {
+        throw new Error(`Phase order goes backward at line ${i + 1}: Phase ${parsed.id} may not follow Phase ${previous.id}; document order is execution order`);
+      }
+      const position = result.length + 1;
+      current = { id: parsed.id, position, number: position, title, start: i + 1, end: lines.length, verification: 0 };
       result.push(current);
     } else if (current && (field?.name === 'verification' || /^ {0,3}#{3,6}\s+(?:\*\*|__|`)?\s*Verification\b/i.test(line))) {
       if (current.verification) {
-        throw new Error(`Phase ${current.number} \u2014 ${current.title} has more than one Verification field (second at line ${i + 1}); expected exactly one per phase`);
+        throw new Error(`Phase ${current.id} \u2014 ${current.title} has more than one Verification field (second at line ${i + 1}); expected exactly one per phase`);
       }
       current.verification = i + 1;
     }
@@ -113,7 +134,7 @@ export function phases(source: string): Phase[] {
   }
   const missing = result.find(p => !p.verification);
   if (missing) {
-    throw new Error(`Phase ${missing.number} \u2014 ${missing.title} is missing a Verification field (expected exactly one Verification:, ### Verification, or list/bold/code form per phase)`);
+    throw new Error(`Phase ${missing.id} \u2014 ${missing.title} is missing a Verification field (expected exactly one Verification:, ### Verification, or list/bold/code form per phase)`);
   }
   return result;
 }
@@ -139,5 +160,6 @@ export function loadPlan(file: string, spec?: string | null) {
   const companion = spec ? realpathSync(spec) : null;
   const source = document(plan);
   const digest = createHash('sha256').update(JSON.stringify([plan, source, companion, companion && document(companion)])).digest('hex');
-  return { plan, spec: companion, digest, phases: phases(source) };
+  const list = phases(source);
+  return { plan, spec: companion, digest, phases: list, sectionDigests: sectionDigests(source, list) };
 }

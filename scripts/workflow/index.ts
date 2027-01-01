@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { coverage, object, type AdaptiveReview } from '../evidence/index.ts';
-import { blockedTasks, dependentsOf, finished, isHeld, taskSummary, type OpRecord, type Run } from '../core/index.ts';
+import { blockedTasks, currentPhaseId, dependentsOf, finished, isHeld, phaseIdsOf, taskSummary, type OpRecord, type Run } from '../core/index.ts';
 import * as git from '../git/index.ts';
 import { openLedger } from '../ledger/index.ts';
-import { contractDigest, loadPlan } from '../plan/index.ts';
+import { contractDigest, loadPlan, phases as parsePhases, sectionDigests as digestsOf } from '../plan/index.ts';
+import { relative, sep } from 'node:path';
 import { event, fileList, fingerprint, type Event as ProtocolEvent } from '../protocol/index.ts';
 
 function checkPlan(run: Run) {
@@ -12,14 +13,26 @@ function checkPlan(run: Run) {
   return source.phases[run.phase - 1];
 }
 
+// Repository-relative pinned plan/spec paths: digest-controlled inputs, not
+// worker scope (see git.changes exclusions).
+function pinnedPaths(run: Run): string[] {
+  const result: string[] = [];
+  for (const p of [run.input.plan, run.input.spec]) {
+    if (!p) continue;
+    const rel = relative(run.input.root, p);
+    if (rel && rel !== '..' && !rel.startsWith(`..${sep}`)) result.push(rel.split(sep).join('/'));
+  }
+  return result;
+}
+
 function checkScope(run: Run) {
-  if (!run.scope) return git.requireClean();
+  if (!run.scope) return git.requireClean(pinnedPaths(run));
   git.validateScope(run.scope);
-  if (git.changes().some(path => !run.scope!.includes(path))) throw new Error('Changes outside the claimed scope');
+  if (git.changes(pinnedPaths(run)).some(path => !run.scope!.includes(path))) throw new Error('Changes outside the claimed scope');
 }
 
 function checkTree(run: Run) {
-  if (!run.candidate || git.candidate(run.scope!, run.stage !== 'verify').tree !== run.candidate.tree) {
+  if (!run.candidate || git.candidate(run.scope!, run.stage !== 'verify', pinnedPaths(run)).tree !== run.candidate.tree) {
     throw new Error('Candidate changed; invalidate the review with retry');
   }
 }
@@ -30,18 +43,20 @@ function requireUnstaged() {
 
 function snapshotDelta(run: Run): { tree: string; changed: string[] } {
   requireUnstaged();
-  const tree = git.snapshotTree();
-  const changed = run.tree ? git.treeChanges(run.tree, tree) : git.changes();
+  const pinned = pinnedPaths(run);
+  const tree = git.snapshotTree(pinned);
+  const changed = (run.tree ? git.treeChanges(run.tree, tree) : git.changes(pinned)).filter(p => !pinned.includes(p));
   return { tree, changed };
 }
 
 function retrySnapshot(run: Run, carry: unknown): { tree: string; changed: string[] } {
   requireUnstaged();
-  const tree = git.snapshotTree();
-  if (!run.tree) return { tree, changed: git.changes() };
-  if (git.treeExists(run.tree)) return { tree, changed: git.treeChanges(run.tree, tree) };
+  const pinned = pinnedPaths(run);
+  const tree = git.snapshotTree(pinned);
+  if (!run.tree) return { tree, changed: git.changes(pinned) };
+  if (git.treeExists(run.tree)) return { tree, changed: git.treeChanges(run.tree, tree).filter(p => !pinned.includes(p)) };
   if (carry !== 'none') throw new Error('Previous checkpoint tree is unavailable; inspect and use carry none to establish a new baseline');
-  return { tree, changed: git.changes() };
+  return { tree, changed: git.changes(pinned) };
 }
 
 const ZERO_TREE = '0'.repeat(40);
@@ -49,7 +64,7 @@ const ZERO_TREE = '0'.repeat(40);
 function inspect(run: Run, transition?: string) {
   const { stage, ticket, head, phase, attempt, input, candidate, feedback, scope } = run;
   const mode = run.mode;
-  const common = { ticket, stage, phase, total: input.count, attempt, head, branch: input.branch, mode,
+  const common = { ticket, stage, phase, phaseId: currentPhaseId(run), total: input.count, attempt, head, branch: input.branch, mode,
     ...(mode === 'adaptive' ? { protocol: 1, contract: (input as { contract?: string }).contract } : {}) };
   if (stage === 'complete' || stage === 'abandoned' || stage === 'blocked') return { ...common, action: stage, feedback };
   const repo = git.repository();
@@ -58,7 +73,7 @@ function inspect(run: Run, transition?: string) {
   const section = checkPlan(run);
   let action: string;
   if (stage === 'committing' && repo.head !== head) {
-    git.confirmCommit(repo.head, head, candidate!.tree);
+    git.confirmCommit(repo.head, head, candidate!.tree, pinnedPaths(run));
     action = 'record';
   } else {
     if (repo.head !== head) throw new Error('Unexpected HEAD; inspect history before continuing');
@@ -80,6 +95,7 @@ function inspect(run: Run, transition?: string) {
     } : undefined,
   } : undefined;
   return { ...common, action, plan: input.plan, spec: input.spec, section, scope, feedback,
+    extensions: run.extensions ?? [],
     previous: run.commits.at(-1), candidate, review: run.review, ...(adaptive ? { adaptive } : {}) };
 }
 
@@ -92,7 +108,8 @@ function statusView(run: Run, repo: ReturnType<typeof git.repository>) {
   const { ops: _ops, input, ...rest } = run;
   const cleanInput = { ...(input as Record<string, unknown>) };
   delete cleanInput.manifests;
-  return { ...rest, input: cleanInput, adaptive: { summary: taskSummary(run) }, observed: { root: repo.root, branch: repo.branch, head: repo.head } };
+  delete cleanInput.sectionDigests;
+  return { ...rest, phaseId: currentPhaseId(run), input: cleanInput, adaptive: { summary: taskSummary(run) }, observed: { root: repo.root, branch: repo.branch, head: repo.head } };
 }
 
 function report(raw: string): unknown {
@@ -107,6 +124,37 @@ function jsonBody(raw: string): Record<string, unknown> {
   try { parsed = JSON.parse(raw); } catch { throw new Error('Expected one JSON object on stdin'); }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Expected one JSON object on stdin');
   return parsed as Record<string, unknown>;
+}
+
+// Previous section identity: stored on init/amend events for new runs; for
+// ledgers written before stable IDs it is read from the pinned plan at the
+// recorded HEAD (the version the old pin describes).
+function previousSections(run: Run) {
+  const ids = phaseIdsOf(run);
+  const stored = 'sectionDigests' in run.input ? run.input.sectionDigests : undefined;
+  if (stored) return { ids, digests: stored };
+  const rel = relative(run.input.root, run.input.plan).split(sep).join('/');
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`)) throw new Error('Cannot establish previous plan sections for amend');
+  const source = git.fileAt(run.head, rel);
+  const list = parsePhases(source);
+  if (list.length !== run.input.count) throw new Error('Cannot establish previous plan sections for amend');
+  return { ids, digests: digestsOf(source, list) };
+}
+
+function amendData(run: Run, planArg?: string, specArg?: string) {
+  const loaded = planArg ? loadPlan(planArg, specArg) : loadPlan(run.input.plan, run.input.spec);
+  const previous = previousSections(run);
+  const oldById = new Map(previous.ids.map((id, i) => [id, previous.digests[i]]));
+  const added: string[] = [];
+  const modified: string[] = [];
+  loaded.phases.forEach((p, i) => {
+    const old = oldById.get(p.id);
+    if (old === undefined) added.push(p.id);
+    else if (old !== loaded.sectionDigests[i]) modified.push(p.id);
+  });
+  const newIds = new Set(loaded.phases.map(p => p.id));
+  const removed = previous.ids.filter(id => !newIds.has(id));
+  return { loaded, previous, added, modified, removed, changed: [...modified, ...added, ...removed] };
 }
 
 function duplicateAck(run: Run, claim: string, op: string, existing: OpRecord, data: ProtocolEvent): Record<string, unknown> {
@@ -154,7 +202,7 @@ export function execute(argsIn: string[], stdin: string) {
       if (run && !finished(run)) throw new Error('Active run: use next or status');
       git.checkWorkspace(repo.dir);
       git.requireClean();
-      const { plan, spec, digest, phases } = loadPlan(token, rest[0]);
+      const { plan, spec, digest, phases, sectionDigests } = loadPlan(token, rest[0]);
       const present = phases.map(p => p.manifest);
       if (adaptiveInit) {
         if (present.some(m => !m)) throw new Error('Adaptive mode requires exactly one looper-phase manifest per phase; no silent fallback');
@@ -164,12 +212,26 @@ export function execute(argsIn: string[], stdin: string) {
           throw new Error('Last phase manifest must include suite and integrated-review checks');
         }
         return save({ type: 'init', root: repo.root, branch: repo.branch, head: repo.head, plan, spec, digest, count: phases.length,
+          phaseIds: phases.map(p => p.id), sectionDigests,
           mode: 'adaptive', protocol: 1, contract: contractDigest(manifests), manifests });
       }
       if (present.some(m => m)) throw new Error('Adaptive manifest present; select init --adaptive or remove the blocks — refusing silent fallback');
-      return save({ type: 'init', root: repo.root, branch: repo.branch, head: repo.head, plan, spec, digest, count: phases.length });
+      return save({ type: 'init', root: repo.root, branch: repo.branch, head: repo.head, plan, spec, digest, count: phases.length,
+        phaseIds: phases.map(p => p.id), sectionDigests });
     }
     if (!run) throw new Error('Expected init PLAN [SPEC]');
+    if (command === 'amend-preview') {
+      if (rest.length > 1) throw new Error('Expected amend-preview [PLAN [SPEC]]');
+      const data = amendData(run, token, rest[0]);
+      const present = data.loaded.phases.map(p => p.manifest);
+      const contract = present.every(m => m) ? contractDigest(present as NonNullable<typeof present[number]>[]) : undefined;
+      return { action: 'amend-preview', digest: data.loaded.digest, oldDigest: run.input.digest,
+        changedPhaseIds: data.changed, addedPhases: data.added, removedPhases: data.removed,
+        modifiedPhases: data.modified, count: data.loaded.phases.length, previousCount: run.input.count,
+        plan: data.loaded.plan, spec: data.loaded.spec, mode: run.mode, ...(contract ? { contract } : {}),
+        phases: data.loaded.phases.map((p, i) => ({ id: p.id, position: p.position, title: p.title,
+          change: data.added.includes(p.id) ? 'added' : data.modified.includes(p.id) ? 'modified' : 'unchanged', digest: data.loaded.sectionDigests[i] })) };
+    }
     if (command === 'status' && args.length === 1) return statusView(run, repo);
     if (command === 'next' && args.length === 1) return inspect(run);
     if (command === 'tasks' && args.length === 2) {
@@ -214,7 +276,7 @@ export function execute(argsIn: string[], stdin: string) {
         build = () => {
           const { tree, changed } = retrySnapshot(run, body.carry);
           const scope = run.scope ?? [];
-          for (const p of [...changed, ...git.changes()]) {
+          for (const p of [...changed, ...git.changes(pinnedPaths(run))]) {
             if (!scope.includes(p)) throw new Error('Retry tree differs outside the claimed scope; inspect before retrying');
           }
           if (run.stage === 'ready') {
@@ -318,12 +380,63 @@ export function execute(argsIn: string[], stdin: string) {
     if (repo.root !== run.input.root || repo.branch !== run.input.branch) throw new Error('Wrong worktree or branch');
     git.checkWorkspace(repo.dir);
     if (command === 'abandon' && !rest.length) return save({ type: command, reason: stdin });
+    if (command === 'amend' && rest.length <= 2) {
+      const body = jsonBody(stdin);
+      object(body, ['reason', 'approvedBy', 'digest']);
+      const data = amendData(run, rest[0], rest[1]);
+      if (body.digest !== data.loaded.digest) {
+        throw new Error('Amend digest mismatch: supplied digest is not the current document version; rerun amend-preview and approve that exact digest');
+      }
+      const present = data.loaded.phases.map(p => p.manifest);
+      let extra: Record<string, unknown> = {};
+      if (run.mode === 'adaptive') {
+        if (present.some(m => !m)) throw new Error('Adaptive mode requires exactly one looper-phase manifest per phase; no silent fallback');
+        const manifests = present as NonNullable<typeof present[number]>[];
+        const last = manifests[manifests.length - 1];
+        if (!last.checks.some(c => c.kind === 'suite') || !last.checks.some(c => c.kind === 'integrated-review')) {
+          throw new Error('Last phase manifest must include suite and integrated-review checks');
+        }
+        extra = { manifests, contract: contractDigest(manifests) };
+      } else if (present.some(m => m)) {
+        throw new Error('Adaptive manifest present; refusing silent fallback - amend cannot switch a legacy run to adaptive');
+      }
+      if (run.stage === 'committing') throw new Error('Cannot amend while committing; record or reconcile the sealed commit first');
+      if (repo.head !== run.head) throw new Error('Unexpected HEAD; use next to reconcile a completed commit');
+      requireUnstaged();
+      if (run.scope) {
+        const revised = present[run.phase - 1]?.files;
+        if (revised) git.validateScope(revised);
+        const stray = git.changes(pinnedPaths(run)).filter(p => !run.scope!.includes(p) || (revised && !revised.includes(p)));
+        if (stray.length) throw new Error(`Changes outside the claimed scope; inspect: ${stray.join(', ')}`);
+      } else {
+        git.requireClean(pinnedPaths(run));
+      }
+      return save({ type: 'amend', reason: body.reason, approvedBy: body.approvedBy, oldDigest: run.input.digest,
+        newDigest: data.loaded.digest, plan: data.loaded.plan, spec: data.loaded.spec, count: data.loaded.phases.length,
+        phaseIds: data.loaded.phases.map(p => p.id), sectionDigests: data.loaded.sectionDigests,
+        previousSectionDigests: data.previous.digests, changed: data.changed, ...extra });
+    }
     checkPlan(run);
     if (command === 'record' && !rest.length && run.stage === 'committing') {
-      git.confirmCommit(repo.head, run.head, run.candidate!.tree);
+      git.confirmCommit(repo.head, run.head, run.candidate!.tree, pinnedPaths(run));
       return save({ type: command, head: repo.head });
     }
     if (repo.head !== run.head) throw new Error('Unexpected HEAD; use next to reconcile a completed commit');
+    if (command === 'extend') {
+      if (!['ready', 'working'].includes(run.stage)) throw new Error(`Cannot extend while ${run.stage}`);
+      if (!rest.length) throw new Error('extend requires at least one FILE');
+      if (run.mode === 'adaptive') throw new Error('Extend is refused in adaptive mode; the manifest fixes the scope - use amend to revise the manifest');
+      const added = fileList(rest);
+      const body = jsonBody(stdin);
+      object(body, ['reason', 'approvedBy']);
+      const { reason, approvedBy } = body;
+      git.validateScope(added);
+      requireUnstaged();
+      const allowed = new Set([...(run.scope ?? []), ...added]);
+      const stray = git.changes(pinnedPaths(run)).filter(p => !allowed.has(p));
+      if (stray.length) throw new Error(`Changes outside the claimed scope; inspect: ${stray.join(', ')}`);
+      return save({ type: 'extend', added, reason, approvedBy });
+    }
     checkScope(run);
     if (command === 'claim') {
       if (run.mode === 'adaptive') {
@@ -346,7 +459,7 @@ export function execute(argsIn: string[], stdin: string) {
     }
     if (command === 'retry' && !rest.length) return save({ type: command, reason: stdin });
     if (command === 'submit' && rest.length === 1 && run.stage === 'working') {
-      const candidate = git.candidate(run.scope!);
+      const candidate = git.candidate(run.scope!, false, pinnedPaths(run));
       if (run.mode === 'adaptive') {
         const { tree } = snapshotDelta(run);
         if (tree !== run.tree) throw new Error('Candidate tree differs from the final checkpoint; checkpoint before submitting');

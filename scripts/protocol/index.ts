@@ -27,6 +27,54 @@ function literalPath(input: unknown) {
   return name;
 }
 
+// Stable phase IDs: digits plus at most one short (1-2 letter) suffix, e.g.
+// `0`, `2`, `2R`, `11b`. Canonical form drops leading zeros in the numeric
+// part; identity and order compare the suffix case-insensitively.
+export function parsePhaseId(value: string): { num: number; suffix: string; id: string } | undefined {
+  const m = /^(\d{1,4})([A-Za-z]{0,2})$/.exec(value);
+  if (!m) return undefined;
+  const num = Number(m[1]);
+  return { num, suffix: m[2], id: `${num}${m[2]}` };
+}
+
+export function comparePhaseIds(a: string, b: string): number {
+  const pa = parsePhaseId(a);
+  const pb = parsePhaseId(b);
+  if (!pa || !pb) throw new Error(`Invalid phase id ${a} or ${b}`);
+  if (pa.num !== pb.num) return pa.num - pb.num;
+  const sa = pa.suffix.toLowerCase();
+  const sb = pb.suffix.toLowerCase();
+  return sa < sb ? -1 : sa > sb ? 1 : 0;
+}
+
+export function phaseIdList(value: unknown): string[] {
+  if (!Array.isArray(value) || !value.length || value.length > 100) throw new Error('Expected 1-100 phase ids');
+  const ids = value.map(v => {
+    const raw = scalar(v);
+    const parsed = parsePhaseId(raw);
+    if (!parsed) throw new Error(`Invalid phase id ${raw}`);
+    return parsed.id;
+  });
+  for (let i = 1; i < ids.length; i++) {
+    const cmp = comparePhaseIds(ids[i - 1], ids[i]);
+    if (cmp === 0) throw new Error(`Duplicate phase id ${ids[i]}`);
+    if (cmp > 0) throw new Error(`Phase order goes backward: ${ids[i - 1]} before ${ids[i]}`);
+  }
+  return ids;
+}
+
+function changedList(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length > 100) throw new Error('Invalid changed phase list');
+  const changed = value.map(v => { const p = parsePhaseId(scalar(v)); if (!p) throw new Error(`Invalid phase id ${String(v)}`); return p.id; });
+  if (new Set(changed.map(c => c.toLowerCase())).size !== changed.length) throw new Error('Duplicate changed phase id');
+  return changed;
+}
+
+function digestList(value: unknown, count: number) {
+  if (!Array.isArray(value) || value.length !== count) throw new Error('Section digests must match the phase count');
+  return value.map(oid);
+}
+
 export function fileList(value: unknown) {
   if (!Array.isArray(value) || !value.length || value.length > 256) throw new Error('Expected 1–256 explicit file paths');
   const files = value.map(literalPath);
@@ -156,21 +204,31 @@ export function event(raw: unknown) {
   switch (type) {
     case 'init': {
       if ('mode' in raw) {
-        const e = fields('root', 'branch', 'head', 'plan', 'spec', 'digest', 'count', 'mode', 'protocol', 'contract', 'manifests');
+        const base = ['root', 'branch', 'head', 'plan', 'spec', 'digest', 'count', 'mode', 'protocol', 'contract', 'manifests'];
+        const ids = 'phaseIds' in raw || 'sectionDigests' in raw;
+        const e = fields(...(ids ? [...base, 'phaseIds', 'sectionDigests'] : base));
         if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
         if (e.mode !== 'adaptive' || e.protocol !== 1) throw new Error('Unsupported run mode or protocol version');
         if (!Array.isArray(e.manifests) || e.manifests.length !== e.count) throw new Error('Adaptive run requires one manifest per phase');
+        if (ids && ('phaseIds' in e) !== ('sectionDigests' in e)) throw new Error('Phase ids and section digests must appear together');
         const manifests = e.manifests.map(manifest);
+        const phaseIds = ids ? phaseIdList(e.phaseIds) : undefined;
+        if (phaseIds && phaseIds.length !== e.count) throw new Error('Phase ids must match the phase count');
         return { type, root: scalar(e.root, 4096), branch: scalar(e.branch), head: oid(e.head),
           plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), digest: oid(e.digest), count: e.count,
           mode: 'adaptive' as const, protocol: 1 as const,
           contract: (() => { const c = scalar(e.contract); if (!/^[0-9a-f]{64}$/.test(c)) throw new Error('Invalid contract identity'); return c; })(),
-          manifests } as const;
+          manifests, ...(phaseIds ? { phaseIds, sectionDigests: digestList(e.sectionDigests, e.count) } : {}) } as const;
       }
-      const e = fields('root', 'branch', 'head', 'plan', 'spec', 'digest', 'count');
+      const ids = 'phaseIds' in raw || 'sectionDigests' in raw;
+      const e = fields(...(ids ? ['root', 'branch', 'head', 'plan', 'spec', 'digest', 'count', 'phaseIds', 'sectionDigests'] : ['root', 'branch', 'head', 'plan', 'spec', 'digest', 'count']));
       if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
+      if (ids && ('phaseIds' in e) !== ('sectionDigests' in e)) throw new Error('Phase ids and section digests must appear together');
+      const phaseIds = ids ? phaseIdList(e.phaseIds) : undefined;
+      if (phaseIds && phaseIds.length !== e.count) throw new Error('Phase ids must match the phase count');
       return { type, root: scalar(e.root, 4096), branch: scalar(e.branch), head: oid(e.head),
-        plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), digest: oid(e.digest), count: e.count } as const;
+        plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), digest: oid(e.digest), count: e.count,
+        ...(phaseIds ? { phaseIds, sectionDigests: digestList(e.sectionDigests, e.count) } : {}) } as const;
     }
     case 'claim': {
       if ('v' in raw) {
@@ -235,6 +293,32 @@ export function event(raw: unknown) {
           writer: scalar(e.writer, 128), invalidate: idList(e.invalidate, 24, false), tree: oid(e.tree) } as const;
       }
       return { type, reason: text(fields('reason').reason) } as const;
+    }
+    case 'extend': {
+      const e = fields('added', 'reason', 'approvedBy');
+      return { type, added: fileList(e.added), reason: text(e.reason),
+        approvedBy: scalar(e.approvedBy, 240) } as const;
+    }
+    case 'amend': {
+      if ('manifests' in raw) {
+        const e = fields('reason', 'approvedBy', 'oldDigest', 'newDigest', 'plan', 'spec', 'count', 'phaseIds', 'sectionDigests', 'previousSectionDigests', 'changed', 'manifests', 'contract');
+        if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
+        if (!Array.isArray(e.manifests) || e.manifests.length !== e.count) throw new Error('Adaptive amendment requires one manifest per phase');
+        return { type, reason: text(e.reason), approvedBy: scalar(e.approvedBy, 240), oldDigest: oid(e.oldDigest), newDigest: oid(e.newDigest),
+          plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), count: e.count,
+          phaseIds: phaseIdList(e.phaseIds), sectionDigests: digestList(e.sectionDigests, e.count),
+          previousSectionDigests: (() => { if (!Array.isArray(e.previousSectionDigests) || e.previousSectionDigests.length < 1 || e.previousSectionDigests.length > 100) throw new Error('Invalid previous section digests'); return e.previousSectionDigests.map(oid); })(),
+          changed: changedList(e.changed),
+          manifests: e.manifests.map(manifest),
+          contract: (() => { const c = scalar(e.contract); if (!/^[0-9a-f]{64}$/.test(c)) throw new Error('Invalid contract identity'); return c; })() } as const;
+      }
+      const e = fields('reason', 'approvedBy', 'oldDigest', 'newDigest', 'plan', 'spec', 'count', 'phaseIds', 'sectionDigests', 'previousSectionDigests', 'changed');
+      if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
+      if (!Array.isArray(e.previousSectionDigests) || e.previousSectionDigests.length < 1 || e.previousSectionDigests.length > 100) throw new Error('Invalid previous section digests');
+      return { type, reason: text(e.reason), approvedBy: scalar(e.approvedBy, 240), oldDigest: oid(e.oldDigest), newDigest: oid(e.newDigest),
+        plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), count: e.count,
+        phaseIds: phaseIdList(e.phaseIds), sectionDigests: digestList(e.sectionDigests, e.count),
+        previousSectionDigests: e.previousSectionDigests.map(oid), changed: changedList(e.changed) } as const;
     }
     case 'abandon': return { type, reason: text(fields('reason').reason) } as const;
     default: throw new Error('Unknown event');

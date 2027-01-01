@@ -20,6 +20,7 @@ export type DecisionState = {
   tasks: string[]; evidence: string; tree: string; actor: string;
 };
 export type RejectionState = { verifier: string; tree: string; summary: string };
+export type ExtensionState = { phase: number; phaseId: string; added: string[]; reason: string; approvedBy: string };
 export type Counters = { tasks: number; starts: number; adaptations: number; findings: number; decisions: number; taskEvents: number; taskBytes: number };
 
 export type Run = {
@@ -34,7 +35,8 @@ export type Run = {
   review?: Of<'review'>;
   feedback?: string;
   lastRejection?: RejectionState;
-  commits: { phase: number; head: string; date: string; handoff: string }[];
+  commits: { phase: number; phaseId?: string; head: string; date: string; handoff: string }[];
+  extensions: ExtensionState[];
   // Adaptive (protocol v1) state; present for adaptive runs, carried for legacy.
   mode: 'legacy' | 'adaptive';
   claimId?: string;
@@ -66,6 +68,17 @@ const DECISION_CAP = 32;
 
 export function finished(run: Run) {
   return run.stage === 'complete' || run.stage === 'abandoned';
+}
+
+// Stable IDs come from the init/amend events; ledgers written before stable
+// IDs carry only a count and derive `1..count`, replaying identically.
+export function phaseIdsOf(run: Run): string[] {
+  const ids = 'phaseIds' in run.input ? run.input.phaseIds : undefined;
+  return ids ?? Array.from({ length: run.input.count }, (_, i) => String(i + 1));
+}
+
+export function currentPhaseId(run: Run): string {
+  return phaseIdsOf(run)[run.phase - 1] ?? String(run.phase);
 }
 
 function repair(run: Run, feedback: string): Run {
@@ -245,7 +258,7 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
     if (prior && !finished(prior)) throw new Error('Active run: use next or status');
     const adaptive = 'mode' in data;
     return {
-      ticket, input: data, head: data.head, phase: 1, attempt: 0, stage: 'ready', commits: [],
+      ticket, input: data, head: data.head, phase: 1, attempt: 0, stage: 'ready', commits: [], extensions: [],
       mode: adaptive ? 'adaptive' : 'legacy',
       tasks: [], findings: [], decisions: [], counters: { ...ZERO }, writers: [], ops: {},
     };
@@ -267,6 +280,11 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
       }
       if ('v' in data) throw new Error('Legacy run rejects an adaptive claim');
       if (run.scope && JSON.stringify(run.scope) !== JSON.stringify(data.scope)) throw new Error('Repair may not change scope');
+      if (!run.scope) {
+        const needed = (run.extensions ?? []).filter(e => e.phaseId === currentPhaseId(run)).flatMap(e => e.added);
+        const missing = needed.filter(f => !data.scope.includes(f));
+        if (missing.length) throw new Error(`Claim must include extended files: ${missing.join(', ')}`);
+      }
       return { ...run, stage: 'working', attempt: run.attempt + 1, scope: data.scope };
     }
     case 'tasks-added': {
@@ -276,7 +294,7 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
       const m = manifestOf(run);
       const usable = new Set(run.tasks.filter(t => t.status !== 'superseded').map(t => t.id));
       validateBatch(run, data.tasks, usable);
-      const initial = run.counters.tasks === 0;
+      const initial = run.tasks.length === 0;
       let adaptations = run.counters.adaptations;
       let findings = run.findings;
       if (!initial) {
@@ -403,6 +421,58 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
       const decision: DecisionState = { ...data.decision, actor: 'parent', findings: [...data.decision.findings], tasks: [...data.decision.tasks], tree: data.tree };
       return { ...run, counters, tasks, findings, decisions: [...run.decisions, decision], paused, ops: recordOp(run, entry, prior.ticket) };
     }
+    case 'extend': {
+      if (run.mode === 'adaptive') throw new Error('Extend is refused in adaptive mode; the manifest fixes the scope - use amend to revise the manifest');
+      if (!['ready', 'working'].includes(run.stage)) break;
+      const overlap = run.scope ? data.added.filter(f => run.scope!.includes(f)) : [];
+      if (overlap.length) throw new Error(`Extend may only add files; already in scope: ${overlap.join(', ')}`);
+      const scope = run.scope ? [...run.scope, ...data.added].sort() : run.scope;
+      if (scope && scope.length > 256) throw new Error('Extended scope exceeds 256 paths');
+      const extension: ExtensionState = { phase: run.phase, phaseId: currentPhaseId(run), added: [...data.added], reason: data.reason, approvedBy: data.approvedBy };
+      return { ...run, scope, candidate: undefined, review: undefined, extensions: [...(run.extensions ?? []), extension] };
+    }
+    case 'amend': {
+      if (run.stage === 'committing' || run.stage === 'blocked') throw new Error(`Cannot amend while ${run.stage}`);
+      if ((run.mode === 'adaptive') !== ('manifests' in data)) throw new Error('Amend cannot switch run mode');
+      if (data.oldDigest !== run.input.digest) throw new Error('Amendment does not match the pinned digest; the pin changed since it was previewed');
+      if (data.phaseIds.length !== data.count || data.sectionDigests.length !== data.count) throw new Error('Amendment phase identity does not match its count');
+      const oldIds = phaseIdsOf(run);
+      const oldDigests = ('sectionDigests' in run.input ? run.input.sectionDigests : undefined) ?? data.previousSectionDigests;
+      if (!oldDigests || oldDigests.length !== run.input.count) throw new Error('Amendment cannot establish the previous phase sections');
+      const completed = run.commits.length;
+      for (let i = 0; i < completed; i++) {
+        if (data.phaseIds[i] !== oldIds[i] || data.sectionDigests[i] !== oldDigests[i]) {
+          throw new Error(`Completed phase ${oldIds[i]} is immutable and cannot be changed by amend`);
+        }
+      }
+      if (data.count <= completed) throw new Error('Amendment leaves no pending phase to run');
+      const input = { ...run.input, digest: data.newDigest, count: data.count, plan: data.plan, spec: data.spec,
+        phaseIds: data.phaseIds, sectionDigests: data.sectionDigests,
+        ...('manifests' in data ? { manifests: data.manifests, contract: data.contract } : {}) } as Run['input'];
+      const pointerId = data.phaseIds[completed];
+      const currentId = oldIds[run.phase - 1];
+      if (pointerId !== currentId) {
+        if (run.attempt || run.extensions.length) throw new Error(`Cannot replace current phase ${currentId} after a claim or extension`);
+        // A pending phase was inserted or removed at the pointer: the first
+        // uncompleted phase is the new current one, with fresh per-phase
+        // state. Receipts and completed phases are untouched.
+        return { ...run, input, stage: 'ready', attempt: 0, extensions: [], scope: undefined, candidate: undefined, review: undefined,
+          feedback: undefined, claimId: undefined, lastClaim: undefined, tasks: [], findings: [], decisions: [],
+          counters: { ...ZERO }, tree: undefined, running: undefined, paused: false, writers: [],
+          lastRejection: undefined, ops: {}, phase: completed + 1 };
+      }
+      // Section hashes alone cannot rule out changes to the spec or preamble.
+      if (data.newDigest !== data.oldDigest || data.sectionDigests[completed] !== oldDigests[completed]) {
+        const repaired = repair(run, data.reason);
+        if ('manifests' in data && data.manifests) {
+          return { ...repaired, input, scope: run.scope ? data.manifests[completed].files : undefined,
+            tasks: [], findings: [], decisions: [], lastClaim: undefined,
+            tree: undefined, paused: false, lastRejection: undefined };
+        }
+        return { ...repaired, input };
+      }
+      return { ...run, input };
+    }
     case 'submit': {
       if (run.stage !== 'working') break;
       if (data.files.some(file => !run.scope?.includes(file))) throw new Error('File outside scope');
@@ -494,9 +564,9 @@ export function apply(prior: Run | undefined, entry: Entry): Run {
     case 'record': {
       if (run.stage !== 'committing' || !run.candidate) break;
       const done = run.phase === run.input.count;
-      const receipt = { phase: run.phase, head: data.head, date, handoff: run.candidate.handoff };
+      const receipt = { phase: run.phase, phaseId: currentPhaseId(run), head: data.head, date, handoff: run.candidate.handoff };
       return { input: run.input, ticket, stage: done ? 'complete' : 'ready', head: data.head,
-        phase: done ? run.phase : run.phase + 1, attempt: 0, commits: [...run.commits, receipt],
+        phase: done ? run.phase : run.phase + 1, attempt: 0, commits: [...run.commits, receipt], extensions: [],
         mode: run.mode, tasks: [], findings: [], decisions: [], counters: { ...ZERO }, writers: [], ops: {} };
     }
     case 'abandon': return { ...run, stage: 'abandoned', feedback: data.reason };

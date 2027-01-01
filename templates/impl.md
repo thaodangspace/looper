@@ -7,6 +7,8 @@ Spec: <companion spec filename>
 
 1 → 2
 
+Phase ids are stable (digits plus at most one short letter suffix, e.g. `0`, `2R`, `11b`); document order is execution order. New plans normally start at 1.
+
 ## Cross-cutting rules
 
 <Repository conventions, scope exclusions, security boundaries and shared gates.>

@@ -1,4 +1,4 @@
-Independently verify Phase <N: title> in <absolute repository root>, branch <branch>, base <SHA>, candidate tree <tree>, changed files <candidate.files>, allowed scope <paths>.
+Independently verify Phase <N: title> in <absolute repository root>, branch <branch>, base <SHA>, candidate tree <tree>, changed files <candidate.files>, allowed scope <paths, including any extend additions with their recorded reasons from status, or `none`>.
 
 - Read <repository rules>, <spec requirements, if any> and <absolute plan path: phase line range and cross-cutting rules>. Verify <objective, exact contracts and expected behavior> against the actual candidate, not the writer's account.
 - Inspect the diff including additions/deletions, scope exclusions, tests and negative controls. Check that the tests exercise the intended rules. Run <approved checks in order, expected results and environment>.
