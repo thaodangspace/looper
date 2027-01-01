@@ -564,6 +564,24 @@ export function inspectOwnedProcessGroup(ownership: ProcessOwnership): OwnedGrou
 }
 
 /**
+ * Read-only scan used only after a leader exits without a captured
+ * ownership record (for example a very short-lived check whose leader
+ * exited before the first process-table capture). Returns true when any
+ * process still sits in `pgid`, false when the scan proves the group is
+ * empty at that instant, and null when no safe determination is possible.
+ * This never signals: presence of members is not proof they are the
+ * leader's descendants, so callers must not signal by this ID alone.
+ */
+export function processGroupHasMembers(pgid: number): boolean | null {
+  if (!Number.isSafeInteger(pgid) || pgid < 2) return null;
+  const table = readProcessTable();
+  if (table === null) return null;
+  const ownGroup = ownProcessGroup(table);
+  if (ownGroup === undefined || pgid === ownGroup) return null;
+  return table.some((entry) => entry.pgid === pgid);
+}
+
+/**
  * Signals an owned process group only after verifying the leader identity.
  * PID reuse or missing identity yields an uncertain result and no signal.
  */

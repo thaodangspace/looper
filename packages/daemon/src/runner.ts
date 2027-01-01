@@ -88,7 +88,9 @@ export const MAX_WORKER_RESOURCE_FILE_BYTES = 256 * 1024;
 
 const PROVIDER_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/;
 const CONTROL = /[\x00-\x1f\x7f]/;
-const WORKER_TOOL_NAMES = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
+// SDK "bash" is refused in M1: Pi spawns it detached, outside the
+// daemon-owned worker process group, so its descendants are not containable.
+const WORKER_TOOL_NAMES = ["read", "edit", "write", "grep", "find", "ls"] as const;
 const WORKER_READ_ONLY_TOOL_NAMES = ["read", "grep", "find", "ls"] as const;
 const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 type LoopWorkerThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -373,6 +375,18 @@ function validateResourceConfig(value: unknown): NormalizedWorkerResourcesConfig
   }
   if (!isRecord(value.tools) || !onlyKeys(value.tools, ["worker", "reviewer"])) {
     throw new LoopModelError("INVALID_MODEL", "Invalid worker tool configuration");
+  }
+  // Refuse the detached SDK shell explicitly; never silently strip it.
+  for (const [label, list] of [
+    ["worker tools", value.tools.worker],
+    ["reviewer tools", value.tools.reviewer],
+  ] as const) {
+    if (Array.isArray(list) && list.includes("bash")) {
+      throw new LoopModelError(
+        "INVALID_MODEL",
+        `Invalid ${label}: bash tool is refused in M1 because its detached process group cannot be contained`,
+      );
+    }
   }
   const tools = {
     worker: readToolList(value.tools.worker, "worker tools", WORKER_TOOL_NAMES),
@@ -2837,7 +2851,12 @@ class RunnerImpl implements LoopRunner {
       const decision = verification.decision;
       const reason = verification.reason;
       const detail = verification.detail;
-      if (decision === "failed" && RETRYABLE_VERIFICATION_REASONS.has(reason) &&
+      // Unconfirmed check containment (an incomplete check record) must
+      // never start a new writer, even if the failure reason alone would
+      // otherwise be retryable.
+      const containmentUncertain = (verification.checks ?? []).some((item) => !item.complete) ||
+        (verification.record?.checks ?? []).some((item) => !item.complete);
+      if (decision === "failed" && !containmentUncertain && RETRYABLE_VERIFICATION_REASONS.has(reason) &&
           reason !== "MISSING_REVIEW" && reason !== "NON_INDEPENDENT_REVIEW" &&
           reason !== "INCOMPLETE_REVIEW" && reason !== "INVALID_REVIEW") {
         const remainingAttempts = contract.limits.maxAttempts -
@@ -2852,7 +2871,8 @@ class RunnerImpl implements LoopRunner {
           verification.record.decision === "passed") {
         // Unexplainable failure; block explicitly.
       }
-      if (reason === "CANDIDATE_CHANGED" || reason === "WORKSPACE_INVALID" ||
+      if (containmentUncertain || reason === "INCOMPLETE_EVIDENCE" ||
+          reason === "CANDIDATE_CHANGED" || reason === "WORKSPACE_INVALID" ||
           reason === "STALE_PRIOR_ATTEMPT" || reason === "REVIEWER_UNKNOWN_OUTCOME" ||
           (reason === "REVIEWER_ADMISSION_REJECTED" && detail === "SLOT_BUSY")) {
         await this.blockWorkspace(workspace.workspaceId, `Verification blocked: ${reason}`);

@@ -3,8 +3,12 @@ import { ProtocolError } from "./errors.js";
 
 export const WORKER_BINDING_VERSION = 1 as const;
 
+// M1 deliberately excludes the SDK "bash" tool: Pi 1.12.0 spawns it in a
+// detached process group outside the daemon-owned worker group, so Looper
+// cannot verify or contain its descendants after worker death. Bindings
+// requesting it fail validation instead of being silently altered.
 export const WORKER_BINDING_TOOL_NAMES = [
-  "read", "bash", "edit", "write", "grep", "find", "ls",
+  "read", "edit", "write", "grep", "find", "ls",
 ] as const;
 export type WorkerBindingToolName = (typeof WORKER_BINDING_TOOL_NAMES)[number];
 

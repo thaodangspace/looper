@@ -1373,6 +1373,113 @@ describe("first loop end to end", () => {
     expect(reviewerDrift.server.requests.filter((request) => !isReviewerRequest(request))).toHaveLength(2);
   }, 45_000);
 
+  test("A1.1/R3: daemon refuses bash tool profiles at preview and creates no loop", async () => {
+    const fixture = await makeFixture({ handler: () => ({ kind: "stall" }) });
+    spawnBuiltDaemon(fixture.home);
+    await waitForDaemon(fixture.home);
+    const client = await connectClient(fixture.home);
+    const source = { kind: "yaml" as const, content: readFileSync(fixture.contractPath, "utf8") };
+    const resourcesPath = join(fixture.home.home, "worker", ".looper", "worker", "resources.json");
+    const originalResources = readFileSync(resourcesPath, "utf8");
+    const changed = JSON.parse(originalResources) as { tools: { worker: string[]; reviewer: string[] } };
+    changed.tools.worker = [...changed.tools.worker, "bash"];
+    writeFileSync(resourcesPath, JSON.stringify(changed, null, 2), { mode: 0o600 });
+    const workerError = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    }).then(() => undefined, (error: unknown) => error);
+    expect(workerError).toBeInstanceOf(ClientError);
+    expect((workerError as ClientError).message).toContain("INVALID_MODEL");
+    expect((workerError as ClientError).message).toMatch(
+      /worker tools: bash tool is refused.*detached process group cannot be contained/i,
+    );
+    expect((await client.listLoops()).loops).toEqual([]);
+    expect(fixture.server.requests).toHaveLength(0);
+    // Reviewer profiles requesting bash are refused the same way.
+    changed.tools.worker = ["read", "edit"];
+    changed.tools.reviewer = ["bash"];
+    writeFileSync(resourcesPath, JSON.stringify(changed, null, 2), { mode: 0o600 });
+    const reviewerError = await client.previewLoop({
+      projectPath: fixture.repo.projectRoot,
+      source,
+    }).then(() => undefined, (error: unknown) => error);
+    expect(reviewerError).toBeInstanceOf(ClientError);
+    expect((reviewerError as ClientError).message).toMatch(
+      /reviewer tools: bash tool is refused/i,
+    );
+    expect((await client.listLoops()).loops).toEqual([]);
+    expect(fixture.server.requests).toHaveLength(0);
+    // Restoring a supported profile previews normally: bash was refused,
+    // never silently stripped from an otherwise runnable request.
+    writeFileSync(resourcesPath, originalResources, { mode: 0o600 });
+    const preview = await client.previewLoop({ projectPath: fixture.repo.projectRoot, source });
+    expect(preview.configDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect((await client.listLoops()).loops).toEqual([]);
+  }, 30_000);
+
+  test("R3: inherited-pipe check containment uncertainty blocks the loop and starts no new writer", async () => {
+    const fixture = await makeFixture();
+    const pidFile = join(fixture.repo.root, "check-descendant.pid");
+    // Contract argv rejects control characters, so the script is one line.
+    const checkScript = [
+      "const { spawn } = require('node:child_process');",
+      "const { writeFileSync } = require('node:fs');",
+      "const descendantCode = 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 8000);';",
+      "const child = spawn(process.execPath, ['-e', descendantCode], { stdio: 'inherit' });",
+      `writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+      "process.exit(0);",
+    ].join(" ");
+    writeFileSync(fixture.contractPath, makeContract({
+      projectRoot: fixture.repo.projectRoot,
+      valueCheckScript: checkScript,
+    }), "utf8");
+    spawnBuiltDaemon(fixture.home);
+    await waitForDaemon(fixture.home);
+    const client = await connectClient(fixture.home);
+    let descendantPid: number | undefined;
+    try {
+      const started = await startLoopForTestClient(client, fixture);
+      const inspected = await waitForLoop(
+        client,
+        started.loopId,
+        (value) => value.observed === "blocked" || value.observed === "completed",
+        25_000,
+      );
+      expect(inspected.observed).toBe("blocked");
+      expect(inspected.blockedReason).toContain("INCOMPLETE_EVIDENCE");
+      expect(inspected.commit).toBeNull();
+      expect(inspected.latestEvidence).toMatchObject({ decision: "failed" });
+      // Exactly one writer attempt (edit tool call + final text) ran; no
+      // reviewer was dispatched and no second writer starts on uncertainty.
+      expect(fixture.server.requests.filter((request) => !isReviewerRequest(request)))
+        .toHaveLength(2);
+      expect(fixture.server.requests.filter(isReviewerRequest)).toHaveLength(0);
+      const duplicate = await startLoopForTestClient(client, fixture);
+      expect(duplicate.loopId).toBe(started.loopId);
+      expect(fixture.server.requests).toHaveLength(2);
+      // The pipe-holding descendant is quarantined, not signaled by ID.
+      expect(existsSync(pidFile)).toBe(true);
+      descendantPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(Number.isSafeInteger(descendantPid)).toBe(true);
+      let alive = false;
+      try {
+        process.kill(descendantPid, 0);
+        alive = true;
+      } catch {
+        alive = false;
+      }
+      expect(alive).toBe(true);
+    } finally {
+      if (descendantPid !== undefined && Number.isSafeInteger(descendantPid)) {
+        try {
+          process.kill(descendantPid, "SIGKILL");
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  }, 45_000);
+
   test("A1.1: secret-bearing input fails closed and legacy observations are redacted", async () => {
     const fixture = await makeFixture({ handler: () => ({ kind: "stall" }) });
     spawnBuiltDaemon(fixture.home);

@@ -3,7 +3,6 @@ import {
   SessionManager,
   SettingsManager,
   createAgentSession,
-  createBashToolDefinition,
   createEditToolDefinition,
   createExtensionRuntime,
   createFindToolDefinition,
@@ -894,12 +893,18 @@ class PiRun {
   }
 
   private createBuiltinTool(name: WorkerToolName): ToolDefinition {
+    // Defense in depth: the SDK bash tool spawns a detached process group
+    // (Pi 1.12.0 createLocalShellOperations) outside the worker group this
+    // adapter runs in, so the daemon cannot contain its descendants.
+    if ((name as string) === "bash") {
+      throw new PreflightError(
+        "bash tool is refused in M1 because its detached process group cannot be contained",
+      );
+    }
     const cwd = this.assignment.cwd;
     switch (name) {
       case "read":
         return createReadToolDefinition(cwd) as unknown as ToolDefinition;
-      case "bash":
-        return createBashToolDefinition(cwd, { exposeSessionEnvironment: false }) as unknown as ToolDefinition;
       case "edit":
         return createEditToolDefinition(cwd) as unknown as ToolDefinition;
       case "write":
@@ -1575,6 +1580,20 @@ class PiRun {
       const modelId = this.assignment.model.model;
       if (binding.model.provider !== provider || binding.model.id !== modelId) {
         throw new PreflightError("Worker authorization binding does not match the assignment model");
+      }
+      // Refuse the detached SDK shell before any runtime, session or prompt.
+      // Checked against both the authorization binding and the loaded role
+      // profile so a forged profile cannot slip bash in by stripping it.
+      const requestedTools: readonly string[] = [
+        ...binding.resources.tools.worker,
+        ...binding.resources.tools.reviewer,
+        ...this.resources.config.tools.worker,
+        ...this.resources.config.tools.reviewer,
+      ];
+      if (requestedTools.includes("bash")) {
+        throw new PreflightError(
+          "bash tool is refused in M1 because its detached process group cannot be contained",
+        );
       }
       if (!workerHasCredential(this.resources, provider)) {
         throw new PreflightError("Provider credentials are unavailable");

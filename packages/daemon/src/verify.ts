@@ -32,7 +32,7 @@ import {
 } from "./git/commit.js";
 import {
   captureOwnedProcessGroup, forkWorker, inspectOwnedProcessGroup,
-  signalOwnedProcessGroup, terminateOwnedProcessGroup,
+  processGroupHasMembers, terminateOwnedProcessGroup,
   type ForkedWorker, type WorkerEnvironment, type WorkerSettlement,
 } from "./workers.js";
 import {
@@ -716,10 +716,26 @@ function cleanCandidateSnapshot(snapshot: CandidateState["snapshot"]): boolean {
     snapshot.untracked.length === 0;
 }
 
+// Pipe drain after leader exit and hard teardown are bounded independently
+// of the leader: inherited stdio must never hold a check (or the daemon)
+// open past these limits.
+const CHECK_DRAIN_GRACE_MS = 1_000;
+const CHECK_TEARDOWN_TIMEOUT_MS = 1_000;
+
 /**
  * Executes one configured check argv without a shell in an explicit directory
  * with a safe environment, bounded redacted captures and an enforced deadline
  * that contains owned descendants.
+ *
+ * Settlement never waits on stdio close alone: the configured lifetime and
+ * a post-exit drain grace bound it independently. Signaling happens only
+ * through verified ownership records; when containment cannot be proven
+ * (missing ownership with remaining group members, a leader that vanished
+ * leaving members behind, or an undrained pipe) the record is incomplete
+ * so verification blocks and quarantines instead of retrying. A missing
+ * executable that never spawned is complete; a short-lived leader missed
+ * by the first capture is confirmed only when a read-only scan proves its
+ * group empty after exit.
  */
 export async function executeVerificationCheck(input: {
   readonly check: CheckCommand;
@@ -749,6 +765,9 @@ export async function executeVerificationCheck(input: {
   return await new Promise<EvidenceCheckRecord>((resolve) => {
     let settled = false;
     let timedOut = false;
+    let drainTimedOut = false;
+    let leaderExited = false;
+    let pipesClosed = false;
     let spawnError: NodeJS.ErrnoException | undefined;
     let truncated = false;
     let exitCode: number | null = null;
@@ -758,7 +777,16 @@ export async function executeVerificationCheck(input: {
     let stdoutBytes = 0;
     let stderrBytes = 0;
     let ownership: ReturnType<typeof captureOwnedProcessGroup> = null;
-    let child: ChildProcess;
+    let child: ChildProcess | undefined;
+    let childPid: number | undefined;
+    let lifetimeTimer: NodeJS.Timeout | undefined;
+    let drainTimer: NodeJS.Timeout | undefined;
+    const clearTimers = (): void => {
+      if (lifetimeTimer !== undefined) clearTimeout(lifetimeTimer);
+      lifetimeTimer = undefined;
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
+      drainTimer = undefined;
+    };
     try {
       child = spawn(check.argv[0]!, check.argv.slice(1), {
         cwd,
@@ -773,8 +801,20 @@ export async function executeVerificationCheck(input: {
       finish();
       return;
     }
-    if (child.pid !== undefined) {
-      ownership = captureOwnedProcessGroup(child.pid);
+    childPid = child.pid;
+    if (childPid !== undefined) {
+      // Capture verified ownership while the leader is (normally) alive.
+      // A transient table failure gets a bounded retry; a leader that
+      // already exited is handled by the post-exit empty-group scan.
+      for (let attempt = 0; attempt < 3 && ownership === null; attempt += 1) {
+        try {
+          ownership = captureOwnedProcessGroup(childPid);
+        } catch {
+          ownership = null;
+        }
+        if (ownership !== null) break;
+        if (attempt < 2 && leaderExited) break;
+      }
     }
     const collect = (chunks: Buffer[], chunk: Buffer, current: number): number => {
       if (current >= MAX_CHECK_CAPTURE_BYTES) {
@@ -796,58 +836,93 @@ export async function executeVerificationCheck(input: {
     child.stderr?.on("data", (chunk: Buffer) => {
       stderrBytes = collect(stderrChunks, chunk, stderrBytes);
     });
-    const timer = setTimeout(() => {
+    // Lifetime bound: settlement is forced through verified teardown at
+    // the configured deadline even if stdio never closes. No unverified
+    // group or leader signal is ever sent from here.
+    lifetimeTimer = setTimeout(() => {
       if (settled) return;
       timedOut = true;
-      if (ownership !== null) {
-        const result = signalOwnedProcessGroup(ownership, "SIGKILL");
-        if (result === "uncertain") {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // The process may already have exited.
-          }
-        }
-      } else if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // The process may already have exited.
-          }
-        }
-      }
+      finish();
     }, timeoutMs);
-    timer.unref?.();
     const captureSpawnError = (error: NodeJS.ErrnoException): void => {
       if (settled) return;
       spawnError = error;
-      clearTimeout(timer);
       finish();
     };
     child.on("error", captureSpawnError);
-    child.on("close", (code, closeSignal) => {
-      if (settled) return;
+    child.on("exit", (code, exitSignal) => {
+      leaderExited = true;
       exitCode = code;
-      signal = closeSignal;
-      clearTimeout(timer);
+      signal = exitSignal;
+      if (settled || pipesClosed) return;
+      // Drain bound independent of leader exit: descendants inheriting
+      // stdio get only this grace to finish writing before teardown.
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
+      drainTimer = setTimeout(() => {
+        if (settled) return;
+        drainTimedOut = true;
+        timedOut = true;
+        finish();
+      }, CHECK_DRAIN_GRACE_MS);
+    });
+    child.on("close", (code, closeSignal) => {
+      pipesClosed = true;
+      if (!leaderExited) {
+        leaderExited = true;
+        exitCode = code;
+        signal = closeSignal;
+      }
       finish();
     });
 
     function finish(): void {
       if (settled) return;
       settled = true;
+      clearTimers();
       void (async () => {
-        let containmentConfirmed = true;
-        if (ownership !== null) {
-          const state = inspectOwnedProcessGroup(ownership);
-          if (state === "owned") {
-            containmentConfirmed =
-              (await terminateOwnedProcessGroup(ownership, { timeoutMs: 1_000 })) === "confirmed";
-          } else if (state === "uncertain") {
-            containmentConfirmed = false;
+        const missingCodeAtFinish = spawnError?.code;
+        const missingAtFinish = missingCodeAtFinish === "ENOENT" ||
+          missingCodeAtFinish === "ENOTDIR";
+        let containmentConfirmed = false;
+        try {
+          if (ownership !== null) {
+            const state = inspectOwnedProcessGroup(ownership);
+            if (state === "gone") {
+              containmentConfirmed = true;
+            } else if (state === "owned") {
+              containmentConfirmed =
+                (await terminateOwnedProcessGroup(ownership, {
+                  timeoutMs: CHECK_TEARDOWN_TIMEOUT_MS,
+                })) === "confirmed";
+            }
+            // "uncertain" (leader gone with members left, identity reuse,
+            // or no process table) is never signaled and never confirmed.
+          } else if (childPid !== undefined && leaderExited) {
+            // First capture missed this leader (for example it exited
+            // during the scan). Only an empty-group read-only scan after
+            // exit confirms containment; any remaining member, or no
+            // scan at all, stays unconfirmed.
+            containmentConfirmed = processGroupHasMembers(childPid) === false;
+          } else if (childPid === undefined && spawnError !== undefined && missingAtFinish) {
+            // The executable never spawned, so no group ever existed.
+            containmentConfirmed = true;
+          }
+        } catch {
+          containmentConfirmed = false;
+        }
+        if (!pipesClosed) {
+          // Release our read ends so a lingering pipe holder cannot keep
+          // the daemon's settlement (or event loop) open. Destroying the
+          // parent end does not signal the descendant.
+          try {
+            child?.stdout?.destroy();
+          } catch {
+            // Stream may already be closed.
+          }
+          try {
+            child?.stderr?.destroy();
+          } catch {
+            // Stream may already be closed.
           }
         }
         const decode = (chunks: Buffer[]): string => {
@@ -879,14 +954,21 @@ export async function executeVerificationCheck(input: {
         let complete: boolean;
         if (missing) {
           status = "missing";
-          complete = true;
+          // Complete only when nothing ever spawned (no pid: containment
+          // is confirmed above) or the group was proven empty after exit.
+          complete = containmentConfirmed;
+        } else if (drainTimedOut) {
+          // Output may be truncated and a pipe holder may still exist,
+          // even if the original group now scans empty.
+          status = "timeout";
+          complete = false;
         } else if (timedOut) {
           status = "timeout";
           complete = containmentConfirmed;
         } else if (spawnError !== undefined) {
           status = "failed";
           complete = false;
-        } else if (exitCode === 0 && signal === null) {
+        } else if (leaderExited && exitCode === 0 && signal === null) {
           status = "passed";
           complete = containmentConfirmed;
         } else if (exitCode !== null) {
@@ -912,7 +994,7 @@ export async function executeVerificationCheck(input: {
           inputDigest,
           outputDigest,
           exitCode: exitCode ?? null,
-          timedOut,
+          timedOut: timedOut || drainTimedOut,
           ...(missing ? { missingBinary: true } : {}),
           ...(truncated ? { truncated: true } : {}),
           ...(stdoutText.length === 0 ? {} : { stdout: stdoutText }),
@@ -1606,7 +1688,12 @@ function failureFromStoredRecord(record: EvidenceRecord): VerificationFailure {
   const reason = record.reason !== undefined && isKnownRejectionReason(record.reason)
     ? record.reason
     : "EVIDENCE_RECORD_FAILED";
-  return failure("failed", reason, {
+  // Replaying quarantined evidence preserves the blocked decision: an
+  // incomplete check (unconfirmed containment) must never become a
+  // retryable failure on replay.
+  const blocked = reason === "INCOMPLETE_EVIDENCE" &&
+    record.checks.some((item) => !item.complete);
+  return failure(blocked ? "blocked" : "failed", reason, {
     ...(record.detail === undefined ? {} : { detail: record.detail }),
     evidenceId: record.evidenceId,
     record,
@@ -1897,25 +1984,34 @@ export async function verifyCandidate(
   const contractChecks = new Map(contract.checks.map((check) => [check.id, check]));
   for (const id of targetCheckIds) {
     const check = contractChecks.get(id)!;
-    checks.push(await executeVerificationCheck({
+    const record = await executeVerificationCheck({
       check,
       scope: "targeted",
       binding,
       cwd: workspace.worktreePath,
       ...(checkEnvironment === undefined ? {} : { environment: checkEnvironment }),
-    }));
+    });
+    checks.push(record);
+    // Unproven containment stops the batch: no further check (and no
+    // reviewer or writer) runs while a descendant may still be live.
+    if (!record.complete) break;
   }
   const targetedFailed = checks.find((check) => check.status !== "passed" || !check.complete);
   if (targetedFailed !== undefined) {
+    if (!targetedFailed.complete) {
+      // Timeout/drain/containment uncertainty is quarantined as blocked,
+      // never as a retryable failed check.
+      return await persistFailure("blocked", "INCOMPLETE_EVIDENCE", {
+        detail: `Targeted check ${targetedFailed.id} containment is unconfirmed (${targetedFailed.status})`,
+      });
+    }
     const reason: VerificationFailureReason = targetedFailed.status === "timeout"
       ? "CHECK_TIMEOUT"
       : targetedFailed.status === "missing" || targetedFailed.missingBinary === true
         ? "CHECK_MISSING"
         : targetedFailed.status === "skipped"
           ? "CHECK_SKIPPED"
-          : !targetedFailed.complete
-            ? "INCOMPLETE_EVIDENCE"
-            : "CHECK_FAILED";
+          : "CHECK_FAILED";
     return await persistFailure("failed", reason, {
       detail: `Targeted check ${targetedFailed.id} failed (${targetedFailed.status})`,
     });
@@ -2280,13 +2376,15 @@ export async function verifyCandidate(
     });
   }
   for (const required of contract.checks) {
-    checks.push(await executeVerificationCheck({
+    const record = await executeVerificationCheck({
       check: required,
       scope: "full",
       binding,
       cwd: workspace.worktreePath,
       ...(checkEnvironment === undefined ? {} : { environment: checkEnvironment }),
-    }));
+    });
+    checks.push(record);
+    if (!record.complete) break;
   }
   const afterFullState = await captureState(home, workspace);
   if ("failure" in afterFullState) return afterFullState.failure;
@@ -2294,6 +2392,14 @@ export async function verifyCandidate(
     return await persistFailure("blocked", "CANDIDATE_CHANGED", {
       detail: "Candidate changed during full check recheck",
       current: false,
+      review,
+      reviewerAttemptId: assignment.attemptId,
+    });
+  }
+  const fullIncomplete = checks.find((item) => item.scope === "full" && !item.complete);
+  if (fullIncomplete !== undefined) {
+    return await persistFailure("blocked", "INCOMPLETE_EVIDENCE", {
+      detail: `Full check ${fullIncomplete.id} containment is unconfirmed (${fullIncomplete.status})`,
       review,
       reviewerAttemptId: assignment.attemptId,
     });

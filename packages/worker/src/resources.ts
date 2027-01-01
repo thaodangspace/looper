@@ -21,8 +21,10 @@ export const WORKER_MODELS_FILE = "models.json";
 export const MAX_WORKER_RESOURCE_FILE_BYTES = 256 * 1024;
 export const WORKER_CONTEXT_BYTES_PER_TOKEN = 3;
 
+// The SDK "bash" tool is refused in M1 (see pi-adapter): its detached
+// process group cannot be independently contained by the daemon.
 export const WORKER_TOOL_NAMES = [
-  "read", "bash", "edit", "write", "grep", "find", "ls",
+  "read", "edit", "write", "grep", "find", "ls",
 ] as const;
 export type WorkerToolName = (typeof WORKER_TOOL_NAMES)[number];
 export const WORKER_READ_ONLY_TOOLS: readonly WorkerBindingReadOnlyToolName[] = Object.freeze([
@@ -261,6 +263,18 @@ function validateResourceConfig(value: unknown): WorkerResourceConfig {
   }
   if (!isRecord(value.tools) || !checkKeys(value.tools, ["worker", "reviewer"])) {
     fail("INVALID_CONFIG", "Invalid worker tool configuration");
+  }
+  // Refuse the detached SDK shell explicitly; never silently strip it.
+  for (const [label, list] of [
+    ["worker tools", value.tools.worker],
+    ["reviewer tools", value.tools.reviewer],
+  ] as const) {
+    if (Array.isArray(list) && list.includes("bash")) {
+      fail(
+        "INVALID_CONFIG",
+        `Invalid ${label}: bash tool is refused in M1 because its detached process group cannot be contained`,
+      );
+    }
   }
   const workerTools = readToolList(value.tools.worker, "worker tools", WORKER_TOOL_NAMES);
   const reviewerTools = readToolList(

@@ -237,7 +237,7 @@ function mergeResourceConfig(
 ): WorkerResourceConfig {
   const base: WorkerResourceConfig = {
     version: 1,
-    tools: { worker: ["read", "bash"], reviewer: ["read", "grep", "find", "ls"] },
+    tools: { worker: ["read", "ls"], reviewer: ["read", "grep", "find", "ls"] },
     limits: {
       maxOutputTokens: 128,
       maxPromptBytes: 16 * 1024,
@@ -512,7 +512,8 @@ describe("fresh Pi SDK worker adapter", () => {
     expect(bodyText).toContain("Stay inside the assigned worktree");
     expect(bodyText).toContain("Earlier progress stays bounded");
     expect(request.body.max_completion_tokens).toBe(128);
-    expect(expectedToolNames(request)).toEqual(expect.arrayContaining(["read", "bash"]));
+    expect(expectedToolNames(request)).toEqual(expect.arrayContaining(["read", "ls"]));
+    expect(expectedToolNames(request)).not.toContain("bash");
     expect(expectedToolNames(request)).not.toContain("write");
     expect(JSON.stringify(request.body)).not.toContain(REASONING_CANARY);
     expect(captured.observations.some((item) => item.summary === "agent_settled")).toBe(true);
@@ -1054,6 +1055,77 @@ ${"A".repeat(4000)}
       LOOPER_WORKER_ID: "worker-1",
     })).toThrow(/Model pricing is unavailable/);
     writeFileSync(modelsPath, validModels, { mode: 0o600 });
+    expect(fixture.requests).toHaveLength(0);
+  });
+
+  test("refuses the detached SDK bash tool at loading and preflight without stripping the profile", async () => {
+    const fixture = await createFixture({
+      handler: () => ({ kind: "text", text: "must not be requested" }),
+    });
+    const resourcesPath = join(fixture.resourceDir, "resources.json");
+    const originalResources = readFileSync(resourcesPath, "utf8");
+    const env = { HOME: fixture.home, LOOPER_WORKER_ID: "worker-1" };
+    for (const workerTools of [["read", "bash"], ["bash"]]) {
+      const changed = JSON.parse(originalResources) as {
+        tools: { worker: string[]; reviewer: string[] };
+      };
+      changed.tools.worker = workerTools;
+      writeFileSync(resourcesPath, JSON.stringify(changed, null, 2), { mode: 0o600 });
+      expect(() => loadWorkerResources(env), workerTools.join(",")).toThrow(
+        /worker tools: bash tool is refused.*detached process group cannot be contained/i,
+      );
+    }
+    writeFileSync(resourcesPath, originalResources, { mode: 0o600 });
+    expect(loadWorkerResources(env).config.tools.worker).toEqual(["read", "ls"]);
+
+    // A forged in-memory profile that bypasses file loading still fails
+    // preflight explicitly instead of running with bash silently removed.
+    const forged = {
+      ...fixture.resources,
+      config: {
+        ...fixture.resources.config,
+        tools: {
+          ...fixture.resources.config.tools,
+          worker: ["read", "bash"] as unknown as WorkerToolName[],
+        },
+      },
+    };
+    const assignment = makeAssignment(fixture);
+    const captured = createIO(assignment);
+    const error = await expectRejects(
+      createPiAdapter({ resources: forged }).run(assignment, captured.io),
+    );
+    expect(error.message).toMatch(/bash tool is refused.*detached process group cannot be contained/i);
+    expect(fixture.requests).toHaveLength(0);
+    expect(captured.usage).toEqual([{
+      providerAttemptId: expect.stringMatching(/^req-[0-9a-f]{16}-0$/),
+      usage: { iterations: 0, toolCalls: 0, durationMs: expect.any(Number), costMicros: 0 },
+      certainty: "exact",
+      final: true,
+    }]);
+    expect(captured.observations.some((item) =>
+      item.type === "error" && /bash tool is refused/i.test(item.summary))).toBe(true);
+
+    // A binding that itself requests bash is rejected at the assignment
+    // boundary before any runtime or request.
+    const rawAssignment = {
+      ...assignment,
+      binding: {
+        ...assignment.binding,
+        resources: {
+          ...assignment.binding!.resources,
+          tools: {
+            ...assignment.binding!.resources.tools,
+            worker: ["read", "bash"],
+          },
+        },
+      },
+    } as unknown as WorkerAssignment;
+    const rawIO = createIO(rawAssignment);
+    const rawError = await expectRejects(
+      createPiAdapter({ resources: fixture.resources }).run(rawAssignment, rawIO.io),
+    );
+    expect(rawError.message).toMatch(/Invalid worker assignment/);
     expect(fixture.requests).toHaveLength(0);
   });
 

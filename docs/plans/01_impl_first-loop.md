@@ -164,6 +164,8 @@ Verification: `pnpm build && pnpm exec vitest run tests/unit/protocol.test.ts te
 
 ## Phase R2 — Enforce CLI authorization and protect durable inputs
 
+Locked at: 589d442d65138bff211db46868167b203331d9d8 — 2027-01-01
+
 Objective: reject conflicting start inputs and prevent source and key leaks (ONE1/6, I04/13). Read [interaction](../architecture/interaction.md) and [persistence](../architecture/persistence.md).
 
 Files: `P/cli/src/loops.ts`, `P/daemon/src/{controls,server,runner,admission,redaction,storage/database,storage/receipts}.ts`, `tests/integration/{cli,first-loop,daemon,storage}.test.ts`, `tests/chaos/controls.test.ts`.

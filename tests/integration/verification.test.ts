@@ -11,7 +11,8 @@ import {
 import type { WorkerUsageMessage } from "@looper/protocol";
 import {
   STORE_MIGRATIONS, STORE_SCHEMA_VERSION, captureCandidateState, commitVerifiedTree,
-  ensureWorkspace, openStore, readWorkspaceFacts, recheckVerifiedCommit, runGit,
+  ensureWorkspace, executeVerificationCheck, openStore, readWorkspaceFacts,
+  recheckVerifiedCommit, runGit,
   verifyCandidate,
   type Store, type StoreFaults,
   type ReviewerExecutorRequest, type VerifyCandidateInput,
@@ -265,6 +266,32 @@ async function bindingFor(prepared: Prepared): Promise<ReviewBinding> {
     subjectDigest: state.subjectDigest,
     snapshotDigest: state.snapshotDigest,
   };
+}
+
+function fixtureProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function killFixtureProcess(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    // Already gone.
+  }
+}
+
+async function waitForFixtureDead(pid: number, timeoutMs = 4_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!fixtureProcessAlive(pid)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return !fixtureProcessAlive(pid);
 }
 
 function approvedSummary(
@@ -737,6 +764,182 @@ describe("independent verification evidence gate", () => {
       }
     }
     expect(alive).toBe(false);
+  }, 20_000);
+
+  test("direct check execution bounds normal, short-lived, missing and timed-out commands", async () => {
+    const prepared = await prepare();
+    const binding = await bindingFor(prepared);
+    const runCheck = (argv: readonly string[], timeoutMs = 5_000) =>
+      executeVerificationCheck({
+        check: { id: "unit", argv, timeoutMs },
+        scope: "targeted",
+        binding,
+        cwd: prepared.worktreePath,
+      });
+
+    const normal = await runCheck([NODE, "-e", "process.stdout.write('check-ok\\n'); process.exit(0)"]);
+    expect(normal).toMatchObject({ status: "passed", complete: true, exitCode: 0 });
+    expect(normal.stdout).toContain("check-ok");
+
+    // /usr/bin/true can exit before the first process-table capture
+    // finishes; the empty-group scan after exit confirms containment.
+    const shortLived = await runCheck(["/usr/bin/true"]);
+    expect(shortLived).toMatchObject({ status: "passed", complete: true, exitCode: 0 });
+
+    const missing = await runCheck(["looper-no-such-binary-verification-direct"]);
+    expect(missing).toMatchObject({
+      status: "missing",
+      complete: true,
+      missingBinary: true,
+    });
+    expect(missing.stderr).toBe("check binary is missing");
+
+    // Safe timeout with escalation: leader alive at the deadline, so the
+    // verified owned group (leader + descendant) is hard-terminated.
+    const fixture = makeFixture({ initialFiles: { "README.md": "initial\n" } });
+    const scriptPath = join(fixture.root, "check-escalation.cjs");
+    const pidFile = join(fixture.root, "escalation-child.pid");
+    writeFileSync(scriptPath, [
+      "const { spawn } = require('node:child_process');",
+      "const { writeFileSync } = require('node:fs');",
+      "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });",
+      "writeFileSync(process.argv[2], String(child.pid));",
+      "setInterval(() => {}, 1000);",
+    ].join("\n"));
+    let descendantPid: number | undefined;
+    try {
+      const started = Date.now();
+      const timed = await runCheck([NODE, scriptPath, pidFile], 250);
+      expect(Date.now() - started).toBeLessThan(5_000);
+      expect(timed).toMatchObject({ status: "timeout", timedOut: true, complete: true });
+      expect(existsSync(pidFile)).toBe(true);
+      descendantPid = Number(readFileSync(pidFile, "utf8"));
+      expect(Number.isSafeInteger(descendantPid)).toBe(true);
+      expect(await waitForFixtureDead(descendantPid)).toBe(true);
+    } finally {
+      if (descendantPid !== undefined && Number.isSafeInteger(descendantPid)) {
+        killFixtureProcess(descendantPid);
+      }
+    }
+  }, 20_000);
+
+  test("bounds inherited pipes after leader exit and blocks verification as quarantined incomplete evidence", async () => {
+    const fixture = makeFixture({ initialFiles: { "README.md": "initial\n" } });
+    const scriptPath = join(fixture.root, "check-inherited-pipe.cjs");
+    const pidFile = join(fixture.root, "inherited-pipe-child.pid");
+    const runsFile = join(fixture.root, "inherited-pipe-runs.txt");
+    writeFileSync(scriptPath, [
+      "const { spawn } = require('node:child_process');",
+      "const { appendFileSync, writeFileSync } = require('node:fs');",
+      `appendFileSync(${JSON.stringify(runsFile)}, 'run\\n');`,
+      "const descendantCode = 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 8000);';",
+      "const child = spawn(process.execPath, ['-e', descendantCode], { stdio: 'inherit' });",
+      "writeFileSync(process.argv[2], String(child.pid));",
+      "process.exit(0);",
+    ].join("\n"));
+    const prepared = await prepare({
+      checks: [{ id: "unit", argv: [NODE, scriptPath, pidFile], timeoutMs: 5_000 }],
+    });
+    let descendantPid: number | undefined;
+    try {
+      const started = Date.now();
+      const result = await verifyCandidate(
+        prepared.store,
+        prepared.home.home,
+        reviewerInput(prepared),
+        { reviewerExecutor: unreachableExecutor() },
+      );
+      // Drain is bounded independently of the 5s check lifetime and of
+      // the leader, which already exited successfully.
+      expect(Date.now() - started).toBeLessThan(4_500);
+      expect(result).toMatchObject({
+        ok: false,
+        decision: "blocked",
+        reason: "INCOMPLETE_EVIDENCE",
+        evidenceId: "evidence-1",
+      });
+      const record = prepared.store.getEvidence("evidence-1");
+      expect(record?.decision).toBe("failed");
+      expect(record?.checks[0]).toMatchObject({
+        status: "timeout",
+        timedOut: true,
+        complete: false,
+        exitCode: 0,
+      });
+      expect(prepared.store.getAttempt("reviewer-attempt-1")).toBeUndefined();
+      expect(await commitVerifiedTree(prepared.store, prepared.home.home, {
+        operationId: "commit-inherited-pipe",
+        workspaceId: "ws-1",
+        evidenceId: "evidence-1",
+      })).toMatchObject({ status: "blocked", reason: "EVIDENCE_NOT_PASSED" });
+      // The descendant was not signaled by unverified identity; it is
+      // still live and quarantined, which is exactly why the decision
+      // blocks instead of retrying. Clean up only this fixture pid.
+      expect(existsSync(pidFile)).toBe(true);
+      descendantPid = Number(readFileSync(pidFile, "utf8"));
+      expect(Number.isSafeInteger(descendantPid)).toBe(true);
+      expect(fixtureProcessAlive(descendantPid)).toBe(true);
+      // Replaying the stored evidence preserves the blocked decision and
+      // does not re-run the check or dispatch a reviewer.
+      const replay = await verifyCandidate(
+        prepared.store,
+        prepared.home.home,
+        reviewerInput(prepared),
+        { reviewerExecutor: unreachableExecutor() },
+      );
+      expect(replay).toMatchObject({
+        ok: false,
+        decision: "blocked",
+        reason: "INCOMPLETE_EVIDENCE",
+      });
+      expect(readFileSync(runsFile, "utf8").trim().split("\n").filter(Boolean)).toHaveLength(1);
+      expect(prepared.store.getAttempt("reviewer-attempt-1")).toBeUndefined();
+    } finally {
+      if (descendantPid !== undefined && Number.isSafeInteger(descendantPid)) {
+        killFixtureProcess(descendantPid);
+        await waitForFixtureDead(descendantPid);
+      }
+    }
+  }, 20_000);
+
+  test("quarantines a check whose leader exits leaving a descendant in its group", async () => {
+    const prepared = await prepare();
+    const binding = await bindingFor(prepared);
+    const fixture = makeFixture({ initialFiles: { "README.md": "initial\n" } });
+    const scriptPath = join(fixture.root, "check-lingering-descendant.cjs");
+    const pidFile = join(fixture.root, "lingering-descendant.pid");
+    writeFileSync(scriptPath, [
+      "const { spawn } = require('node:child_process');",
+      "const { writeFileSync } = require('node:fs');",
+      "const descendantCode = 'setInterval(() => {}, 1000); setTimeout(() => process.exit(0), 8000);';",
+      "const child = spawn(process.execPath, ['-e', descendantCode], { stdio: 'ignore' });",
+      "writeFileSync(process.argv[2], String(child.pid));",
+      "process.exit(0);",
+    ].join("\n"));
+    let descendantPid: number | undefined;
+    try {
+      const started = Date.now();
+      const record = await executeVerificationCheck({
+        check: { id: "unit", argv: [NODE, scriptPath, pidFile], timeoutMs: 5_000 },
+        scope: "targeted",
+        binding,
+        cwd: prepared.worktreePath,
+      });
+      expect(Date.now() - started).toBeLessThan(4_000);
+      // Whether ownership was captured before the leader vanished or the
+      // capture was missed entirely, a surviving group member means
+      // containment is unconfirmed: passed exit, incomplete evidence.
+      expect(record).toMatchObject({ status: "passed", complete: false, exitCode: 0 });
+      expect(existsSync(pidFile)).toBe(true);
+      descendantPid = Number(readFileSync(pidFile, "utf8"));
+      expect(Number.isSafeInteger(descendantPid)).toBe(true);
+      expect(fixtureProcessAlive(descendantPid)).toBe(true);
+    } finally {
+      if (descendantPid !== undefined && Number.isSafeInteger(descendantPid)) {
+        killFixtureProcess(descendantPid);
+        await waitForFixtureDead(descendantPid);
+      }
+    }
   }, 20_000);
 
   test("rejects missing reviewer responses, reviewer admission rejection and self-review", async () => {
