@@ -15,10 +15,12 @@ Phase ids are stable (digits plus at most one short letter suffix, e.g. `0`, `2R
 
 Adaptive option: only if adaptive execution is approved, add exactly one fenced `looper-phase` JSON block (version 1) to each phase below — files, objectives with check refs, checks, limits — and start with `init --adaptive`. See references/workflow.md#adaptive-mode-protocol-v1. Without that approval, add no such block.
 
+Phase kinds and handoffs: a phase may declare `Kind: evidence` (a read-only probe or external check on the unchanged tree: claim with no files, submit, independent review, record the checked HEAD, no commit) or `Kind: gate` (stop for an explicit user decision: `next` returns `await-user` until the approval is recorded; no commit). The default is `Kind: change` (one commit). A phase may also declare `Depends on: 1, 3` with earlier phase ids whose handoffs `next` must return alongside the last phase's handoff. Evidence and gate phases are legacy-only (no adaptive manifest).
+
 ## Phase 1 — <First buildable outcome>
 
 Objective: <requirement IDs and observable behavior>
-Depends on: <baseline assumptions>
+Kind: change
 Files: <literal paths to create, modify or delete, including tests>
 Exclusions: <paths or behavior reserved for later phases>
 Effort: <S/M/L/XL>
@@ -36,7 +38,8 @@ Effort: <S/M/L/XL>
 ## Phase 2 — <Integrated outcome>
 
 Objective: <remaining requirement IDs and observable behavior>
-Depends on: <Phase 1 interface and defaults>
+Kind: change
+Depends on: 1
 Files: <literal paths including tests and documentation>
 Exclusions: <out-of-scope changes>
 Effort: <S/M/L/XL>

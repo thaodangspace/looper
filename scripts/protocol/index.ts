@@ -1,4 +1,4 @@
-import { adaptiveReview, object, review, text } from '../evidence/index.ts';
+import { adaptiveReview, HANDOFF_LIMIT, object, review, text } from '../evidence/index.ts';
 
 function scalar(input: unknown, max = 500) {
   const value = text(input, max);
@@ -61,6 +61,36 @@ export function phaseIdList(value: unknown): string[] {
     if (cmp > 0) throw new Error(`Phase order goes backward: ${ids[i - 1]} before ${ids[i]}`);
   }
   return ids;
+}
+
+// Phase kinds: `change` is the default commit flow; `evidence` proves
+// something on an unchanged tree; `gate` waits for an explicit user decision.
+export const PHASE_KINDS = ['change', 'evidence', 'gate'] as const;
+export type PhaseKind = typeof PHASE_KINDS[number];
+
+function kindList(value: unknown, count: number): PhaseKind[] {
+  if (!Array.isArray(value) || value.length !== count) throw new Error('Phase kinds must match the phase count');
+  return value.map(v => enumValue(v, PHASE_KINDS, 'phase kind') as PhaseKind);
+}
+
+function dependsList(value: unknown, count: number, ids: string[]): string[][] {
+  if (!Array.isArray(value) || value.length !== count) throw new Error('Phase dependencies must match the phase count');
+  return value.map((entry, i) => {
+    if (!Array.isArray(entry) || entry.length > 100) throw new Error('Phase dependencies must be lists of phase ids');
+    const deps = entry.map(v => {
+      const raw = scalar(v);
+      const parsed = parsePhaseId(raw);
+      if (!parsed) throw new Error(`Invalid dependency phase id ${raw}`);
+      return parsed.id;
+    });
+    if (new Set(deps.map(d => d.toLowerCase())).size !== deps.length) throw new Error('Duplicate dependency phase id');
+    for (const dep of deps) {
+      const at = ids.findIndex(id => id.toLowerCase() === dep.toLowerCase());
+      if (at < 0) throw new Error(`Dependency on unknown phase ${dep}`);
+      if (at >= i) throw new Error(`Dependency on later phase ${dep}: a phase may depend only on earlier phases`);
+    }
+    return deps;
+  });
 }
 
 function changedList(value: unknown): string[] {
@@ -206,28 +236,41 @@ export function event(raw: unknown) {
       if ('mode' in raw) {
         const base = ['root', 'branch', 'head', 'plan', 'spec', 'digest', 'count', 'mode', 'protocol', 'contract', 'manifests'];
         const ids = 'phaseIds' in raw || 'sectionDigests' in raw;
-        const e = fields(...(ids ? [...base, 'phaseIds', 'sectionDigests'] : base));
+        const meta = 'kinds' in raw || 'dependsOn' in raw;
+        const e = fields(...base, ...(ids ? ['phaseIds', 'sectionDigests'] : []), ...(meta ? ['kinds', 'dependsOn'] : []));
         if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
         if (e.mode !== 'adaptive' || e.protocol !== 1) throw new Error('Unsupported run mode or protocol version');
         if (!Array.isArray(e.manifests) || e.manifests.length !== e.count) throw new Error('Adaptive run requires one manifest per phase');
         if (ids && ('phaseIds' in e) !== ('sectionDigests' in e)) throw new Error('Phase ids and section digests must appear together');
+        if (meta && ('kinds' in e) !== ('dependsOn' in e)) throw new Error('Phase kinds and dependencies must appear together');
         const manifests = e.manifests.map(manifest);
         const phaseIds = ids ? phaseIdList(e.phaseIds) : undefined;
         if (phaseIds && phaseIds.length !== e.count) throw new Error('Phase ids must match the phase count');
+        const effectiveIds = phaseIds ?? Array.from({ length: e.count }, (_, i) => String(i + 1));
+        const kinds = meta ? kindList(e.kinds, e.count) : Array.from({ length: e.count }, (): PhaseKind => 'change');
+        const dependsOn = meta ? dependsList(e.dependsOn, e.count, effectiveIds) : Array.from({ length: e.count }, () => [] as string[]);
         return { type, root: scalar(e.root, 4096), branch: scalar(e.branch), head: oid(e.head),
           plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), digest: oid(e.digest), count: e.count,
           mode: 'adaptive' as const, protocol: 1 as const,
           contract: (() => { const c = scalar(e.contract); if (!/^[0-9a-f]{64}$/.test(c)) throw new Error('Invalid contract identity'); return c; })(),
-          manifests, ...(phaseIds ? { phaseIds, sectionDigests: digestList(e.sectionDigests, e.count) } : {}) } as const;
+          manifests, kinds, dependsOn,
+          ...(phaseIds ? { phaseIds, sectionDigests: digestList(e.sectionDigests, e.count) } : {}) } as const;
       }
       const ids = 'phaseIds' in raw || 'sectionDigests' in raw;
-      const e = fields(...(ids ? ['root', 'branch', 'head', 'plan', 'spec', 'digest', 'count', 'phaseIds', 'sectionDigests'] : ['root', 'branch', 'head', 'plan', 'spec', 'digest', 'count']));
+      const meta = 'kinds' in raw || 'dependsOn' in raw;
+      const e = fields('root', 'branch', 'head', 'plan', 'spec', 'digest', 'count',
+        ...(ids ? ['phaseIds', 'sectionDigests'] : []), ...(meta ? ['kinds', 'dependsOn'] : []));
       if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
       if (ids && ('phaseIds' in e) !== ('sectionDigests' in e)) throw new Error('Phase ids and section digests must appear together');
+      if (meta && ('kinds' in e) !== ('dependsOn' in e)) throw new Error('Phase kinds and dependencies must appear together');
       const phaseIds = ids ? phaseIdList(e.phaseIds) : undefined;
       if (phaseIds && phaseIds.length !== e.count) throw new Error('Phase ids must match the phase count');
+      const effectiveIds = phaseIds ?? Array.from({ length: e.count }, (_, i) => String(i + 1));
+      const kinds = meta ? kindList(e.kinds, e.count) : Array.from({ length: e.count }, (): PhaseKind => 'change');
+      const dependsOn = meta ? dependsList(e.dependsOn, e.count, effectiveIds) : Array.from({ length: e.count }, () => [] as string[]);
       return { type, root: scalar(e.root, 4096), branch: scalar(e.branch), head: oid(e.head),
         plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), digest: oid(e.digest), count: e.count,
+        kinds, dependsOn,
         ...(phaseIds ? { phaseIds, sectionDigests: digestList(e.sectionDigests, e.count) } : {}) } as const;
     }
     case 'claim': {
@@ -236,7 +279,8 @@ export function event(raw: unknown) {
         if (e.v !== 1) throw new Error('Unsupported adaptive event version');
         return { type, v: 1 as const, scope: fileList(e.scope), claim: scalar(e.claim, 128), baseTree: oid(e.baseTree) } as const;
       }
-      return { type, scope: fileList(fields('scope').scope) } as const;
+      // An empty scope is the evidence claim; the core refuses it for change phases.
+      return { type, scope: pathList(fields('scope').scope) } as const;
     }
     case 'tasks-added': {
       const bind = opFields(raw, ['phase', 'claim', 'op', 'finding', 'tasks']);
@@ -276,7 +320,9 @@ export function event(raw: unknown) {
     }
     case 'submit': {
       const e = fields('worker', 'handoff', 'files', 'tree');
-      return { type, worker: scalar(e.worker, 128), handoff: text(e.handoff), files: fileList(e.files), tree: oid(e.tree) } as const;
+      // Evidence submissions carry no files; change phases are refused empty
+      // files by the core (legacy) and by the Git candidate check (workflow).
+      return { type, worker: scalar(e.worker, 128), handoff: text(e.handoff, HANDOFF_LIMIT), files: pathList(e.files), tree: oid(e.tree) } as const;
     }
     case 'review': {
       const e = fields('verifier', 'report');
@@ -284,7 +330,19 @@ export function event(raw: unknown) {
       return { type, verifier: scalar(e.verifier, 128), report: isAdaptive ? adaptiveReview(e.report) : review(e.report) } as const;
     }
     case 'seal': fields(); return { type } as const;
-    case 'record': return { type, head: oid(fields('head').head) } as const;
+    case 'record': {
+      if (!('kind' in raw)) return { type, head: oid(fields('head').head) } as const;
+      if (raw.kind === 'gate') {
+        const e = fields('head', 'kind', 'decision', 'approved', 'approvedBy');
+        if (e.approved !== true) throw new Error('Gate record requires explicit user approval (approved: true); a denied gate never advances');
+        return { type, head: oid(e.head), kind: 'gate' as const, decision: text(e.decision), approved: true as const, approvedBy: scalar(e.approvedBy, 240) } as const;
+      }
+      if (raw.kind === 'evidence') {
+        const e = fields('head', 'kind');
+        return { type, head: oid(e.head), kind: 'evidence' as const } as const;
+      }
+      throw new Error('Invalid record kind');
+    }
     case 'retry': {
       if ('v' in raw) {
         const bind = opFields(raw, ['phase', 'claim', 'op', 'reason', 'carry', 'invalidate', 'tree', 'writer']);
@@ -300,25 +358,34 @@ export function event(raw: unknown) {
         approvedBy: scalar(e.approvedBy, 240) } as const;
     }
     case 'amend': {
+      const meta = 'kinds' in raw || 'dependsOn' in raw;
       if ('manifests' in raw) {
-        const e = fields('reason', 'approvedBy', 'oldDigest', 'newDigest', 'plan', 'spec', 'count', 'phaseIds', 'sectionDigests', 'previousSectionDigests', 'changed', 'manifests', 'contract');
+        const e = fields('reason', 'approvedBy', 'oldDigest', 'newDigest', 'plan', 'spec', 'count', 'phaseIds', 'sectionDigests', 'previousSectionDigests', 'changed', 'manifests', 'contract', ...(meta ? ['kinds', 'dependsOn'] : []));
         if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
         if (!Array.isArray(e.manifests) || e.manifests.length !== e.count) throw new Error('Adaptive amendment requires one manifest per phase');
+        if (meta && ('kinds' in e) !== ('dependsOn' in e)) throw new Error('Phase kinds and dependencies must appear together');
+        const amendIds = phaseIdList(e.phaseIds);
+        const kinds = meta ? kindList(e.kinds, e.count) : Array.from({ length: e.count }, (): PhaseKind => 'change');
+        const dependsOn = meta ? dependsList(e.dependsOn, e.count, amendIds) : Array.from({ length: e.count }, () => [] as string[]);
         return { type, reason: text(e.reason), approvedBy: scalar(e.approvedBy, 240), oldDigest: oid(e.oldDigest), newDigest: oid(e.newDigest),
           plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), count: e.count,
-          phaseIds: phaseIdList(e.phaseIds), sectionDigests: digestList(e.sectionDigests, e.count),
+          phaseIds: amendIds, sectionDigests: digestList(e.sectionDigests, e.count),
           previousSectionDigests: (() => { if (!Array.isArray(e.previousSectionDigests) || e.previousSectionDigests.length < 1 || e.previousSectionDigests.length > 100) throw new Error('Invalid previous section digests'); return e.previousSectionDigests.map(oid); })(),
           changed: changedList(e.changed),
-          manifests: e.manifests.map(manifest),
+          manifests: e.manifests.map(manifest), kinds, dependsOn,
           contract: (() => { const c = scalar(e.contract); if (!/^[0-9a-f]{64}$/.test(c)) throw new Error('Invalid contract identity'); return c; })() } as const;
       }
-      const e = fields('reason', 'approvedBy', 'oldDigest', 'newDigest', 'plan', 'spec', 'count', 'phaseIds', 'sectionDigests', 'previousSectionDigests', 'changed');
+      const e = fields('reason', 'approvedBy', 'oldDigest', 'newDigest', 'plan', 'spec', 'count', 'phaseIds', 'sectionDigests', 'previousSectionDigests', 'changed', ...(meta ? ['kinds', 'dependsOn'] : []));
       if (typeof e.count !== 'number' || !Number.isInteger(e.count) || e.count < 1 || e.count > 100) throw new Error('Invalid phase count');
       if (!Array.isArray(e.previousSectionDigests) || e.previousSectionDigests.length < 1 || e.previousSectionDigests.length > 100) throw new Error('Invalid previous section digests');
+      if (meta && ('kinds' in e) !== ('dependsOn' in e)) throw new Error('Phase kinds and dependencies must appear together');
+      const amendIds = phaseIdList(e.phaseIds);
+      const kinds = meta ? kindList(e.kinds, e.count) : Array.from({ length: e.count }, (): PhaseKind => 'change');
+      const dependsOn = meta ? dependsList(e.dependsOn, e.count, amendIds) : Array.from({ length: e.count }, () => [] as string[]);
       return { type, reason: text(e.reason), approvedBy: scalar(e.approvedBy, 240), oldDigest: oid(e.oldDigest), newDigest: oid(e.newDigest),
         plan: scalar(e.plan, 4096), spec: e.spec === null ? null : scalar(e.spec, 4096), count: e.count,
-        phaseIds: phaseIdList(e.phaseIds), sectionDigests: digestList(e.sectionDigests, e.count),
-        previousSectionDigests: e.previousSectionDigests.map(oid), changed: changedList(e.changed) } as const;
+        phaseIds: amendIds, sectionDigests: digestList(e.sectionDigests, e.count),
+        previousSectionDigests: e.previousSectionDigests.map(oid), changed: changedList(e.changed), kinds, dependsOn } as const;
     }
     case 'abandon': return { type, reason: text(fields('reason').reason) } as const;
     default: throw new Error('Unknown event');

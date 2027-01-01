@@ -13,10 +13,21 @@ function benignPairValue(v: string): boolean {
     || /^(?:\*+|x+)$/i.test(v);
 }
 
+// Handoffs get their own larger limit than every other report field: a
+// phase with several exports and deviations needs more than 2,000 bytes,
+// while summaries, reasons and decisions stay at the tighter bound.
+export const HANDOFF_LIMIT = 8192;
+// Total bytes of dependency/last-phase handoffs returned by `next` at once.
+export const HANDOFF_TOTAL_LIMIT = 16384;
+
 // Reports are attestations by the parent, not shell commands or captured transcripts.
 export function text(value: unknown, limit = 2000): string {
-  if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > limit || /[\x00-\x08\x0b-\x1f\x7f]/.test(value)) {
+  if (typeof value !== 'string' || !value.trim() || /[\x00-\x08\x0b-\x1f\x7f]/.test(value)) {
     throw new Error(`Expected nonempty text of at most ${limit} bytes`);
+  }
+  const size = Buffer.byteLength(value);
+  if (size > limit) {
+    throw new Error(`Expected nonempty text of at most ${limit} bytes (got ${size} bytes)`);
   }
   // Refusals name the matched rule and never echo the matched value.
   const refuse = (rule: string): never => {
