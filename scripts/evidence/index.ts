@@ -1,10 +1,39 @@
+// A value after `name:` looks like a secret only when it is long and/or mixes
+// character classes (32-character random token: refused; a type name, a CSS
+// custom property, a URL, a number, or an ordinary word: not refused).
+function secretLike(v: string): boolean {
+  const classes = [/[a-z]/, /[A-Z]/, /[0-9]/, /[^a-zA-Z0-9]/].filter(re => re.test(v)).length;
+  return v.length >= 24 || (v.length >= 16 && classes >= 2) || (v.length >= 12 && classes >= 3);
+}
+
+// Common placeholders and technical examples in reports.
+function benignPairValue(v: string): boolean {
+  return /^--[\w-]+$/.test(v) || /^https?:\/\//i.test(v) || /^\d{1,8}$/.test(v)
+    || /^(?:null|none|nil|undefined|true|false|masked|redacted|placeholder|example|todo|pending|unset|missing|empty|string|number|boolean|object|unknown|any|void)$/i.test(v)
+    || /^(?:\*+|x+)$/i.test(v);
+}
+
 // Reports are attestations by the parent, not shell commands or captured transcripts.
 export function text(value: unknown, limit = 2000): string {
   if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > limit || /[\x00-\x08\x0b-\x1f\x7f]/.test(value)) {
     throw new Error(`Expected nonempty text of at most ${limit} bytes`);
   }
-  if (/-----BEGIN .*PRIVATE KEY|\b(?:sk-|gh[pousr]_)[\w-]{12,}|\bbearer\s+\S+|(?:password|api[_-]?key|token)\s*[:=]\s*\S+|<thinking>/i.test(value)) {
-    throw new Error('Remove credentials and private reasoning from the report');
+  // Refusals name the matched rule and never echo the matched value.
+  const refuse = (rule: string): never => {
+    throw new Error(`Refused credential-like report text (rule: ${rule}); remove credentials and private reasoning from the report`);
+  };
+  if (/-----BEGIN .*PRIVATE KEY/i.test(value)) refuse('private-key');
+  if (/\b(?:sk-|gh[pousr]_)[\w-]{12,}/i.test(value)) refuse('known-key-prefix');
+  if (/\beyJ[\w-]+\.[\w-]+\.[\w-]+/.test(value)) refuse('jwt');
+  if (/\bbearer\s+\S+/i.test(value)) refuse('bearer-token');
+  if (/<thinking>/i.test(value)) refuse('private-reasoning');
+  for (const match of value.matchAll(/(password|api[_-]?key|token)\s*([:=])\s*([^\s]+)/gi)) {
+    const v = (match[3] ?? '').replace(/^["'`([{<]+/, '').replace(/["'`)\]}>.,;:!?]+$/, '');
+    if (!v || benignPairValue(v)) continue;
+    // `=` binds the next token as the value, so a nontrivial bare assignment
+    // is refused. A colon in prose or a type (`token: string`) is refused
+    // only when the following token looks like a secret.
+    if ((match[2] === '=' && v.length >= 4) || secretLike(v)) refuse('credential-pair');
   }
   return value.trim();
 }
